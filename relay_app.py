@@ -14,8 +14,8 @@ st.set_page_config(page_title="DISCOM Relay Coordination", layout="wide")
 
 st.title("⚡ Protection Relay Time Grading (OC & EF)")
 st.markdown("""
-**Hierarchical Constraint Mode (with Google Sheet Import, PTR NGR & %Z Fault Ceilings):** 
-Enforces the "Hard Ceiling Rule". Imports field relay data directly from `Form Responses 1` (coalescing all conditional division/substation sections and converting CT % settings into Primary Amps) and caps downstream High-Sets by upstream limits, PTR `%Z` 3-phase limits, and PTR Neutral Earth Resistance ($R_{\\text{NGR}}$).
+**Hierarchical Constraint Mode (33kV In → 33kV PTR → 11kV PTR/Main → 11kV Feeder):** 
+Enforces the "Hard Ceiling Rule" and automatically audits every substation's existing **100 ms High-Set** and **TMS downstream coordination** after loading from Google Sheets.
 """)
 
 # --- DATABASE & GOOGLE SHEETS LOGIC ---
@@ -23,24 +23,30 @@ DATA_FILE = "discom_relay_database.csv"
 GSHEET_URL = "https://docs.google.com/spreadsheets/d/1jzdbWPRC-zKd7qeQ9d5_eimUjqwYd5LbtCtTxmuhmOQ/edit?usp=sharing"
 SERVICE_ACCOUNT_FILE = "service_account.json"
 
-COLUMNS = [
+BASE_COLUMNS = [
     "Division", "Substation", "Feeder", "Voltage", "CT (A)", "Curve",
     "PTR MVA", "PTR %Z", "PTR NGR (Ohms)", "Max NGR EF (A)",
     "OC Pick-up (A)", "OC TMS", "OC Inst (A)", 
     "EF Pick-up (A)", "EF TMS", "EF Inst (A)"
 ]
 
+AUDIT_COLUMNS = [
+    "Hierarchy", "Upstream Ref", "100ms HS Check", "Rec. HS <= (A)", "TMS Check", "Audit Note"
+]
+
+COLUMNS = BASE_COLUMNS + AUDIT_COLUMNS
+
 FLOAT_COLUMNS = [
     "CT (A)", "PTR MVA", "PTR %Z", "PTR NGR (Ohms)", "Max NGR EF (A)",
     "OC Pick-up (A)", "OC TMS", "OC Inst (A)", 
-    "EF Pick-up (A)", "EF TMS", "EF Inst (A)"
+    "EF Pick-up (A)", "EF TMS", "EF Inst (A)", "Rec. HS <= (A)"
 ]
 
 def enforce_float_dtypes(df):
     """Ensures all numerical columns (especially OC TMS and EF TMS) remain strict float64."""
     for col in COLUMNS:
         if col not in df.columns:
-            df[col] = np.nan
+            df[col] = np.nan if col in FLOAT_COLUMNS else ""
     for f_col in FLOAT_COLUMNS:
         df[f_col] = pd.to_numeric(df[f_col], errors="coerce").astype("float64")
     return df[COLUMNS]
@@ -88,7 +94,6 @@ def clean_numeric_field(val):
     s = str(val).strip()
     if not s or "no relay" in s.lower() or s.lower() in ("nan", "none", "na", "n/a", "-"):
         return None
-    # Python 3.11+ requires (?i) at the very start of each regex pattern
     s = re.sub(r'(?i)\bO\b', '0', s)
     s = re.sub(r'(?i)O(?=\.)', '0', s)
     s = re.sub(r'(?i)(?<=\.)O', '0', s)
@@ -97,7 +102,6 @@ def clean_numeric_field(val):
     return float(m.group(0)) if m else None
 
 def parse_ct_primary(ct_str):
-    """Extracts primary CT amps from '200/5', '600/1', or '300'."""
     if not ct_str:
         return None
     s = str(ct_str).strip()
@@ -106,7 +110,6 @@ def parse_ct_primary(ct_str):
     return clean_numeric_field(s)
 
 def normalize_voltage_label(v_str):
-    """Maps '33 KV PTR protection', '11 KV', '132 KV' -> '33 kV', '11 kV', '132 kV'."""
     s = str(v_str).lower()
     if "132" in s:
         return "132 kV"
@@ -115,7 +118,6 @@ def normalize_voltage_label(v_str):
     return "11 kV"
 
 def normalize_curve_label(c_str):
-    """Maps '1.3', '1.3Sec', '1.3 Sec' -> '1.3 Sec curve', and '3', '3.0', '3.0Sec' -> '3.0 Sec curve'."""
     s = str(c_str).strip().lower()
     if "1.3" in s or "1,3" in s:
         return "1.3 Sec curve"
@@ -123,195 +125,7 @@ def normalize_curve_label(c_str):
         return "3.0 Sec curve"
     return "1.3 Sec curve"
 
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_google_sheet_tabs():
-    """Fetches available worksheet names from the Google Sheet."""
-    client = get_gspread_client()
-    sh = client.open_by_url(GSHEET_URL)
-    return [ws.title for ws in sh.worksheets()]
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_and_parse_sheet_tab(tab_name):
-    """
-    Reads either 'Form Responses 1' (coalescing ALL conditional section columns per row
-    and converting CT % pickups/high-sets to Primary Amps) or a previously saved coordination tab.
-    """
-    client = get_gspread_client()
-    sh = client.open_by_url(GSHEET_URL)
-    ws = sh.worksheet(tab_name)
-    all_values = ws.get_all_values()
-    if not all_values or len(all_values) < 2:
-        return enforce_float_dtypes(pd.DataFrame(columns=COLUMNS))
-
-    headers = [str(h).strip() for h in all_values[0]]
-    rows = all_values[1:]
-
-    # Case A: Already in Coordination Database format (e.g. saved Division or Date tab)
-    if "OC Pick-up (A)" in headers and "Substation" in headers:
-        df_saved = pd.DataFrame(rows, columns=headers)
-        for col in COLUMNS:
-            if col not in df_saved.columns:
-                df_saved[col] = np.nan
-        df_saved["Division"] = df_saved["Division"].replace("", tab_name).fillna(tab_name)
-        return enforce_float_dtypes(df_saved)
-
-    # Case B: 'Form Responses 1' with conditional section columns across multiple branches
-    def coalesce_row_by_keywords(r_padded, keywords, exclude=None):
-        """
-        Scans EVERY column in the row whose header matches `keywords` (not in `exclude`)
-        and returns the first non-blank value, completely skipping empty conditional sections.
-        """
-        exclude = exclude or []
-        for i, h in enumerate(headers):
-            hl = h.lower()
-            if any(ex in hl for ex in exclude):
-                continue
-            if any(k in hl for k in keywords):
-                val = r_padded[i].strip()
-                if val and val.lower() not in ("nan", "none", "null"):
-                    return val
-        return ""
-
-    parsed_records = []
-
-    for r in rows:
-        r_padded = r + [""] * (len(headers) - len(r))
-
-        div_val = coalesce_row_by_keywords(r_padded, ["division", "name of division", "div"])
-        if not div_val:
-            continue
-
-        substation_raw = coalesce_row_by_keywords(
-            r_padded, ["substation", "sub-station", "s/s", "33/11"], exclude=["feeder", "code"]
-        )
-        substation_val = substation_raw.upper() if substation_raw else "UNSPECIFIED"
-
-        feeder_val = coalesce_row_by_keywords(
-            r_padded, ["name of feeder", "feeder", "bay"], exclude=["voltage", "code"]
-        )
-        if not feeder_val:
-            continue
-
-        raw_voltage = coalesce_row_by_keywords(r_padded, ["feeder voltage", "voltage"])
-        voltage_val = normalize_voltage_label(raw_voltage) if raw_voltage else "11 kV"
-
-        raw_ct = coalesce_row_by_keywords(r_padded, ["ct rating", "ct ratio", "ct"])
-        ct_pri = parse_ct_primary(raw_ct)
-
-        raw_curve = coalesce_row_by_keywords(r_padded, ["idmt curve", "curve"])
-        curve_val = normalize_curve_label(raw_curve)
-
-        raw_oc_pct = coalesce_row_by_keywords(r_padded, ["oc pick", "idmt oc", "overcurrent pick"])
-        raw_oc_tms = coalesce_row_by_keywords(r_padded, ["tms value of oc", "oc tms"], exclude=["ef", "earth", "51n", "51g"])
-        raw_oc_hs_pct = coalesce_row_by_keywords(r_padded, ["over current high set", "oc high set", "oc inst"], exclude=["ef", "earth"])
-
-        raw_ef_pct = coalesce_row_by_keywords(r_padded, ["earth fault percentage", "idmt earth fault", "ef pick"])
-        raw_ef_tms = coalesce_row_by_keywords(r_padded, ["tms value of ef", "ef tms", "earth tms"], exclude=["oc", "overcurrent"])
-        raw_ef_hs_pct = coalesce_row_by_keywords(r_padded, ["earth fault high set", "ef high set", "ef inst"], exclude=["oc", "overcurrent"])
-
-        oc_pct = clean_numeric_field(raw_oc_pct)
-        oc_tms = clean_numeric_field(raw_oc_tms)
-        oc_hs_pct = clean_numeric_field(raw_oc_hs_pct)
-
-        ef_pct = clean_numeric_field(raw_ef_pct)
-        ef_tms = clean_numeric_field(raw_ef_tms)
-        ef_hs_pct = clean_numeric_field(raw_ef_hs_pct)
-
-        # Convert Percentage of CT Rating -> Primary Amps
-        oc_pu_amps = round(ct_pri * (oc_pct / 100.0), 2) if (ct_pri and oc_pct and oc_pct > 0) else None
-        oc_inst_amps = round(ct_pri * (oc_hs_pct / 100.0), 2) if (ct_pri and oc_hs_pct and oc_hs_pct > 0) else None
-        ef_pu_amps = round(ct_pri * (ef_pct / 100.0), 2) if (ct_pri and ef_pct and ef_pct > 0) else None
-        ef_inst_amps = round(ct_pri * (ef_hs_pct / 100.0), 2) if (ct_pri and ef_hs_pct and ef_hs_pct > 0) else None
-
-        # Infer PTR MVA if mentioned in Feeder name (e.g., '33 KV 5 MVA PTR' -> 5.0)
-        ptr_mva_inferred = None
-        m_mva = re.search(r"(\d+(?:\.\d+)?)\s*MVA", feeder_val.upper())
-        if m_mva:
-            ptr_mva_inferred = float(m_mva.group(1))
-
-        # Check if NGR resistance was recorded anywhere in the form
-        raw_ngr = coalesce_row_by_keywords(r_padded, ["ngr", "neutral earth", "neutral resistance", "earthing resistance"])
-        ngr_val = clean_numeric_field(raw_ngr)
-        max_ngr_ef = None
-        if ngr_val and ngr_val > 0:
-            v_kv_num = parse_voltage(voltage_val)
-            max_ngr_ef = round(((v_kv_num * 1000.0) / math.sqrt(3)) / ngr_val, 2)
-
-        parsed_records.append({
-            "Division": div_val,
-            "Substation": substation_val,
-            "Feeder": feeder_val,
-            "Voltage": voltage_val,
-            "CT (A)": ct_pri,
-            "Curve": curve_val,
-            "PTR MVA": ptr_mva_inferred,
-            "PTR %Z": None,
-            "PTR NGR (Ohms)": ngr_val,
-            "Max NGR EF (A)": max_ngr_ef,
-            "OC Pick-up (A)": oc_pu_amps,
-            "OC TMS": float(oc_tms) if oc_tms is not None else np.nan,
-            "OC Inst (A)": oc_inst_amps,
-            "EF Pick-up (A)": ef_pu_amps,
-            "EF TMS": float(ef_tms) if ef_tms is not None else np.nan,
-            "EF Inst (A)": ef_inst_amps
-        })
-
-    return enforce_float_dtypes(pd.DataFrame(parsed_records, columns=COLUMNS))
-
-def sanitize_tab_name(raw_name):
-    if not raw_name or pd.isna(raw_name) or str(raw_name).strip() == "":
-        return datetime.now().strftime("%d-%b-%Y")
-    clean = re.sub(r'[\\/*?:\[\]]', '-', str(raw_name).strip().upper())
-    return clean[:95]
-
-def sync_to_gsheet(dataframe, mode="overwrite", division_tab=None):
-    client = get_gspread_client()
-    sh = client.open_by_url(GSHEET_URL)
-    tab_name = sanitize_tab_name(division_tab)
-    clean_df = dataframe.fillna("").astype(str)
-    
-    try:
-        worksheet = sh.worksheet(tab_name)
-        if mode == "overwrite":
-            worksheet.clear()
-            data_to_write = [clean_df.columns.values.tolist()] + clean_df.values.tolist()
-            worksheet.update(values=data_to_write, range_name="A1")
-        elif mode == "append":
-            existing_records = worksheet.get_all_values()
-            if not existing_records:
-                worksheet.append_row(clean_df.columns.values.tolist())
-            worksheet.append_rows(clean_df.values.tolist())
-    except gspread.exceptions.WorksheetNotFound:
-        worksheet = sh.add_worksheet(title=tab_name, rows="200", cols="25")
-        data_to_write = [clean_df.columns.values.tolist()] + clean_df.values.tolist()
-        worksheet.update(values=data_to_write, range_name="A1")
-        
-    return tab_name
-
-def sync_analytics_to_gsheet(analytics_data):
-    client = get_gspread_client()
-    sh = client.open_by_url(GSHEET_URL)
-    tab_name = "Analytics_" + datetime.now().strftime("%d-%b-%Y")
-    
-    headers = list(analytics_data.keys())
-    values = [str(v) if pd.notna(v) and v is not None else "N/A" for v in analytics_data.values()]
-    
-    try:
-        worksheet = sh.worksheet(tab_name)
-        existing_records = worksheet.get_all_values()
-        if not existing_records:
-            worksheet.append_row(headers)
-        worksheet.append_row(values)
-    except gspread.exceptions.WorksheetNotFound:
-        worksheet = sh.add_worksheet(title=tab_name, rows="200", cols="25")
-        worksheet.append_row(headers)
-        worksheet.append_row(values)
-        
-    return tab_name
-
-db_df = load_db()
-
-# --- CORE MATH & PTR NGR LOGIC ---
+# --- CORE MATH & HIERARCHY LOGIC ---
 CURVE_CONSTANTS = {
     "1.3 Sec curve": 0.0607,
     "3.0 Sec curve": 0.14
@@ -330,6 +144,29 @@ def parse_voltage(v_str):
         return float(str(v_str).lower().replace("kv", "").strip())
     except Exception:
         return 11.0
+
+def classify_hierarchy_level(voltage_str, feeder_name):
+    """
+    Assigns a numeric tier (1=highest upstream -> 4=lowest downstream) and readable label
+    so varied naming conventions per substation map cleanly:
+      1: 33kV Incomer (33kV In / Line / Source)
+      2: 33kV PTR (HV side of Power Transformer)
+      3: 11kV PTR / Main (LV Incomer / Main of PTR)
+      4: 11kV Feeder (Outgoing 11kV Feeders)
+    """
+    v = parse_voltage(voltage_str)
+    fn = str(feeder_name).lower()
+
+    if v >= 100:
+        return 0, "0. 132kV Source"
+    elif v >= 30:
+        if any(k in fn for k in ["ptr", "mva", "trafo", "transformer", "tx"]):
+            return 2, "2. 33kV PTR"
+        return 1, "1. 33kV In"
+    else:
+        if any(k in fn for k in ["ptr", "main", "incomer", "inc", "mva", "lv", "trafo", "transformer"]):
+            return 3, "3. 11kV PTR/Main"
+        return 4, "4. 11kV Feeder"
 
 def calculate_ptr_ngr_and_sc(v_ll_kv, ptr_mva, ptr_z_pct, ngr_ohms, ct_primary):
     v_ln_volts = (v_ll_kv * 1000.0) / math.sqrt(3)
@@ -373,7 +210,7 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
     up_tms = pd.to_numeric(up_row.get(f"{fault_type} TMS"), errors="coerce")
 
     if pd.isna(down_pu) or pd.isna(up_pu) or pd.isna(down_tms) or pd.isna(up_tms):
-        return None, None, None, None, trans_ratio, "Pick-up or TMS parameters missing."
+        return None, None, None, None, trans_ratio, "Pick-up or TMS missing."
 
     up_ptr_stats = calculate_ptr_ngr_and_sc(
         up_v, up_row.get("PTR MVA"), up_row.get("PTR %Z"), up_row.get("PTR NGR (Ohms)"), up_row.get("CT (A)")
@@ -419,7 +256,7 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
 
     if low >= high:
         math_limit = high
-        msg = f"Bounded directly by physical fault ceiling ({high:.0f} A)."
+        msg = f"Bounded by fault ceiling ({high:.0f} A)."
     else:
         m_low = get_margin(low)
         m_high = get_margin(high)
@@ -427,10 +264,10 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
         if np.isnan(m_low):
             msg = "Relays do not operate at low currents."
         elif m_low < margin:
-            msg = f"Grading Fails early (margin {m_low*1000:.0f}ms at pick-up)."
+            msg = f"Grading fails at pick-up ({m_low*1000:.0f}ms < 100ms)."
         elif m_high > margin:
             math_limit = high
-            msg = f"Selective across full fault range up to {high:.0f} A."
+            msg = f"Selective up to {high:.0f} A."
         else:
             mid = low
             for _ in range(100):
@@ -445,7 +282,7 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
                 if abs(m_mid - margin) < 0.001:
                     break
             math_limit = mid
-            msg = f"Mathematical convergence at {math_limit:.0f} A."
+            msg = f"100ms convergence at {math_limit:.0f} A."
 
     upstream_inst = pd.to_numeric(up_row.get(f"{fault_type} Inst (A)"), errors="coerce")
     ceiling_limit = None
@@ -455,22 +292,293 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
     final_limit = math_limit
     if ceiling_limit is not None and (final_limit is None or ceiling_limit < final_limit):
         final_limit = ceiling_limit
-        msg = "Capped by Upstream High-Set limit."
+        msg = f"Capped by Upstream High-Set ({ceiling_limit:.0f} A)."
     if physical_ceiling is not None and (final_limit is None or physical_ceiling < final_limit):
         final_limit = physical_ceiling
-        msg = f"Capped by PTR {'NGR Earth Fault' if fault_type == 'EF' else '%Z Short-Circuit'} limit ({physical_ceiling:.0f} A)."
+        msg = f"Capped by PTR {'NGR EF' if fault_type == 'EF' else '%Z SC'} limit ({physical_ceiling:.0f} A)."
 
     return final_limit, math_limit, ceiling_limit, physical_ceiling, trans_ratio, msg
 
-# --- UI INJECTION ---
-st.sidebar.header("🎨 UI Settings")
-dark_mode = st.sidebar.toggle("🌙 Enable Dark Mode", value=True)
-if dark_mode:
-    st.markdown("""<style>.stApp { background-color: #0E1117; color: #FAFAFA; }</style>""", unsafe_allow_html=True)
-    plot_template = "plotly_dark"
-else:
-    plot_template = "plotly_white"
+def run_hierarchical_audit(df, margin_sec=0.100):
+    """
+    Groups relays by Substation, classifies each into:
+      1. 33kV In -> 2. 33kV PTR -> 3. 11kV PTR/Main -> 4. 11kV Feeder
+    and checks BOTH:
+      - 100ms High-Set Pass/Fail (existing OC Inst vs calculated hard ceiling/100ms limit)
+      - TMS Pass/Fail (downstream vs immediate upstream operating margin >= 100ms)
+    """
+    if df is None or df.empty:
+        return enforce_float_dtypes(pd.DataFrame(columns=COLUMNS))
 
+    work_df = enforce_float_dtypes(df.copy())
+    work_df["_tier_num"] = 4
+
+    for idx, row in work_df.iterrows():
+        t_num, t_label = classify_hierarchy_level(row.get("Voltage", "11 kV"), row.get("Feeder", ""))
+        work_df.at[idx, "_tier_num"] = t_num
+        work_df.at[idx, "Hierarchy"] = t_label
+        work_df.at[idx, "Upstream Ref"] = "Root / Source"
+        work_df.at[idx, "100ms HS Check"] = "N/A"
+        work_df.at[idx, "Rec. HS <= (A)"] = np.nan
+        work_df.at[idx, "TMS Check"] = "PASS"
+        work_df.at[idx, "Audit Note"] = "Top-level relay (no upstream in S/S)."
+
+    # Sort cleanly by Substation and Hierarchy Tier
+    work_df = work_df.sort_values(by=["Substation", "_tier_num", "Feeder"]).reset_index(drop=True)
+
+    for ss_name, grp in work_df.groupby("Substation", sort=False):
+        grp_indices = grp.index.tolist()
+        for idx in grp_indices:
+            row = work_df.loc[idx]
+            curr_tier = int(row["_tier_num"])
+            curr_tms = pd.to_numeric(row.get("OC TMS"), errors="coerce")
+            curr_inst = pd.to_numeric(row.get("OC Inst (A)"), errors="coerce")
+
+            # Basic TMS validity check
+            if pd.isna(curr_tms) or float(curr_tms) <= 0:
+                work_df.at[idx, "TMS Check"] = "FAIL"
+                work_df.at[idx, "Audit Note"] = "Missing or invalid OC TMS."
+                continue
+
+            # Find immediate upstream relay inside the same substation (highest tier number strictly < curr_tier)
+            upstream_candidates = grp[grp["_tier_num"] < curr_tier]
+            if upstream_candidates.empty:
+                continue
+
+            immediate_up_tier = upstream_candidates["_tier_num"].max()
+            up_row = upstream_candidates[upstream_candidates["_tier_num"] == immediate_up_tier].iloc[0]
+            work_df.at[idx, "Upstream Ref"] = f"{up_row['Feeder']} ({up_row['Voltage']})"
+
+            up_tms = pd.to_numeric(up_row.get("OC TMS"), errors="coerce")
+            final_limit, math_limit, ceil_limit, phys_limit, t_ratio, msg = calculate_high_set_limit(
+                up_row, row, fault_type="OC", margin=margin_sec
+            )
+
+            # Populate Recommended HS Limit
+            if final_limit is not None:
+                work_df.at[idx, "Rec. HS <= (A)"] = round(float(final_limit), 1)
+
+            # 1) TMS Coordination Check (Downstream vs Upstream)
+            tms_fail = False
+            notes = []
+            if "fails at pick-up" in msg.lower():
+                tms_fail = True
+                notes.append("TMS margin < 100ms at pick-up.")
+            elif pd.notna(up_tms) and row["Voltage"] == up_row["Voltage"] and float(curr_tms) >= float(up_tms):
+                tms_fail = True
+                notes.append(f"TMS {curr_tms:.4f} >= upstream {up_tms:.4f}.")
+            elif final_limit is None:
+                tms_fail = True
+                notes.append(msg)
+
+            work_df.at[idx, "TMS Check"] = "FAIL" if tms_fail else "PASS"
+
+            # 2) 100ms High-Set Check (Existing OC Inst vs Recommended Limit)
+            if pd.isna(curr_inst) or float(curr_inst) <= 0:
+                if final_limit is not None:
+                    work_df.at[idx, "100ms HS Check"] = "PASS (No HS)"
+                    notes.append(f"Set HS <= {final_limit:.0f}A if enabled.")
+                else:
+                    work_df.at[idx, "100ms HS Check"] = "FAIL"
+                    notes.append("No safe HS limit available.")
+            else:
+                if final_limit is None:
+                    work_df.at[idx, "100ms HS Check"] = "FAIL"
+                    notes.append(f"Existing HS {curr_inst:.0f}A unsafe ({msg})")
+                elif float(curr_inst) <= float(final_limit) * 1.005:
+                    work_df.at[idx, "100ms HS Check"] = f"PASS ({curr_inst:.0f}A <= {final_limit:.0f}A)"
+                    notes.append(msg)
+                else:
+                    work_df.at[idx, "100ms HS Check"] = f"FAIL ({curr_inst:.0f}A > {final_limit:.0f}A)"
+                    notes.append(f"Reduce HS from {curr_inst:.0f}A to <= {final_limit:.0f}A.")
+
+            work_df.at[idx, "Audit Note"] = " | ".join(notes) if notes else msg
+
+    return enforce_float_dtypes(work_df.drop(columns=["_tier_num"]))
+
+def highlight_coordination_failures(row):
+    """Highlights entire row red if either 100ms HS Check or TMS Check fails, green if both pass."""
+    hs_status = str(row.get("100ms HS Check", ""))
+    tms_status = str(row.get("TMS Check", ""))
+    if "FAIL" in hs_status or "FAIL" in tms_status:
+        return ["background-color: #ffebee; color: #b71c1c; font-weight: 500;"] * len(row)
+    elif "PASS" in hs_status and "PASS" in tms_status:
+        return ["background-color: #e8f5e9; color: #1b5e20;"] * len(row)
+    return [""] * len(row)
+
+# --- GOOGLE SHEETS FETCHING ---
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_google_sheet_tabs():
+    client = get_gspread_client()
+    sh = client.open_by_url(GSHEET_URL)
+    return [ws.title for ws in sh.worksheets()]
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_and_parse_sheet_tab(tab_name):
+    client = get_gspread_client()
+    sh = client.open_by_url(GSHEET_URL)
+    ws = sh.worksheet(tab_name)
+    all_values = ws.get_all_values()
+    if not all_values or len(all_values) < 2:
+        return enforce_float_dtypes(pd.DataFrame(columns=COLUMNS))
+
+    headers = [str(h).strip() for h in all_values[0]]
+    rows = all_values[1:]
+
+    if "OC Pick-up (A)" in headers and "Substation" in headers:
+        df_saved = pd.DataFrame(rows, columns=headers)
+        for col in COLUMNS:
+            if col not in df_saved.columns:
+                df_saved[col] = np.nan if col in FLOAT_COLUMNS else ""
+        df_saved["Division"] = df_saved["Division"].replace("", tab_name).fillna(tab_name)
+        return run_hierarchical_audit(enforce_float_dtypes(df_saved))
+
+    def coalesce_row_by_keywords(r_padded, keywords, exclude=None):
+        exclude = exclude or []
+        for i, h in enumerate(headers):
+            hl = h.lower()
+            if any(ex in hl for ex in exclude):
+                continue
+            if any(k in hl for k in keywords):
+                val = r_padded[i].strip()
+                if val and val.lower() not in ("nan", "none", "null"):
+                    return val
+        return ""
+
+    parsed_records = []
+    for r in rows:
+        r_padded = r + [""] * (len(headers) - len(r))
+        div_val = coalesce_row_by_keywords(r_padded, ["division", "name of division", "div"])
+        if not div_val:
+            continue
+
+        substation_raw = coalesce_row_by_keywords(
+            r_padded, ["substation", "sub-station", "s/s", "33/11"], exclude=["feeder", "code"]
+        )
+        substation_val = substation_raw.upper() if substation_raw else "UNSPECIFIED"
+
+        feeder_val = coalesce_row_by_keywords(
+            r_padded, ["name of feeder", "feeder", "bay"], exclude=["voltage", "code"]
+        )
+        if not feeder_val:
+            continue
+
+        raw_voltage = coalesce_row_by_keywords(r_padded, ["feeder voltage", "voltage"])
+        voltage_val = normalize_voltage_label(raw_voltage) if raw_voltage else "11 kV"
+
+        raw_ct = coalesce_row_by_keywords(r_padded, ["ct rating", "ct ratio", "ct"])
+        ct_pri = parse_ct_primary(raw_ct)
+
+        raw_curve = coalesce_row_by_keywords(r_padded, ["idmt curve", "curve"])
+        curve_val = normalize_curve_label(raw_curve)
+
+        raw_oc_pct = coalesce_row_by_keywords(r_padded, ["oc pick", "idmt oc", "overcurrent pick"])
+        raw_oc_tms = coalesce_row_by_keywords(r_padded, ["tms value of oc", "oc tms"], exclude=["ef", "earth", "51n", "51g"])
+        raw_oc_hs_pct = coalesce_row_by_keywords(r_padded, ["over current high set", "oc high set", "oc inst"], exclude=["ef", "earth"])
+
+        raw_ef_pct = coalesce_row_by_keywords(r_padded, ["earth fault percentage", "idmt earth fault", "ef pick"])
+        raw_ef_tms = coalesce_row_by_keywords(r_padded, ["tms value of ef", "ef tms", "earth tms"], exclude=["oc", "overcurrent"])
+        raw_ef_hs_pct = coalesce_row_by_keywords(r_padded, ["earth fault high set", "ef high set", "ef inst"], exclude=["oc", "overcurrent"])
+
+        oc_pct = clean_numeric_field(raw_oc_pct)
+        oc_tms = clean_numeric_field(raw_oc_tms)
+        oc_hs_pct = clean_numeric_field(raw_oc_hs_pct)
+
+        ef_pct = clean_numeric_field(raw_ef_pct)
+        ef_tms = clean_numeric_field(raw_ef_tms)
+        ef_hs_pct = clean_numeric_field(raw_ef_hs_pct)
+
+        oc_pu_amps = round(ct_pri * (oc_pct / 100.0), 2) if (ct_pri and oc_pct and oc_pct > 0) else None
+        oc_inst_amps = round(ct_pri * (oc_hs_pct / 100.0), 2) if (ct_pri and oc_hs_pct and oc_hs_pct > 0) else None
+        ef_pu_amps = round(ct_pri * (ef_pct / 100.0), 2) if (ct_pri and ef_pct and ef_pct > 0) else None
+        ef_inst_amps = round(ct_pri * (ef_hs_pct / 100.0), 2) if (ct_pri and ef_hs_pct and ef_hs_pct > 0) else None
+
+        ptr_mva_inferred = None
+        m_mva = re.search(r"(\d+(?:\.\d+)?)\s*MVA", feeder_val.upper())
+        if m_mva:
+            ptr_mva_inferred = float(m_mva.group(1))
+
+        raw_ngr = coalesce_row_by_keywords(r_padded, ["ngr", "neutral earth", "neutral resistance", "earthing resistance"])
+        ngr_val = clean_numeric_field(raw_ngr)
+        max_ngr_ef = None
+        if ngr_val and ngr_val > 0:
+            v_kv_num = parse_voltage(voltage_val)
+            max_ngr_ef = round(((v_kv_num * 1000.0) / math.sqrt(3)) / ngr_val, 2)
+
+        parsed_records.append({
+            "Division": div_val,
+            "Substation": substation_val,
+            "Feeder": feeder_val,
+            "Voltage": voltage_val,
+            "CT (A)": ct_pri,
+            "Curve": curve_val,
+            "PTR MVA": ptr_mva_inferred,
+            "PTR %Z": None,
+            "PTR NGR (Ohms)": ngr_val,
+            "Max NGR EF (A)": max_ngr_ef,
+            "OC Pick-up (A)": oc_pu_amps,
+            "OC TMS": float(oc_tms) if oc_tms is not None else np.nan,
+            "OC Inst (A)": oc_inst_amps,
+            "EF Pick-up (A)": ef_pu_amps,
+            "EF TMS": float(ef_tms) if ef_tms is not None else np.nan,
+            "EF Inst (A)": ef_inst_amps
+        })
+
+    return run_hierarchical_audit(enforce_float_dtypes(pd.DataFrame(parsed_records, columns=BASE_COLUMNS)))
+
+def sanitize_tab_name(raw_name):
+    if not raw_name or pd.isna(raw_name) or str(raw_name).strip() == "":
+        return datetime.now().strftime("%d-%b-%Y")
+    clean = re.sub(r'[\\/*?:\[\]]', '-', str(raw_name).strip().upper())
+    return clean[:95]
+
+def sync_to_gsheet(dataframe, mode="overwrite", division_tab=None):
+    client = get_gspread_client()
+    sh = client.open_by_url(GSHEET_URL)
+    tab_name = sanitize_tab_name(division_tab)
+    clean_df = dataframe.fillna("").astype(str)
+    
+    try:
+        worksheet = sh.worksheet(tab_name)
+        if mode == "overwrite":
+            worksheet.clear()
+            data_to_write = [clean_df.columns.values.tolist()] + clean_df.values.tolist()
+            worksheet.update(values=data_to_write, range_name="A1")
+        elif mode == "append":
+            existing_records = worksheet.get_all_values()
+            if not existing_records:
+                worksheet.append_row(clean_df.columns.values.tolist())
+            worksheet.append_rows(clean_df.values.tolist())
+    except gspread.exceptions.WorksheetNotFound:
+        worksheet = sh.add_worksheet(title=tab_name, rows="200", cols="30")
+        data_to_write = [clean_df.columns.values.tolist()] + clean_df.values.tolist()
+        worksheet.update(values=data_to_write, range_name="A1")
+    return tab_name
+
+def sync_analytics_to_gsheet(analytics_data):
+    client = get_gspread_client()
+    sh = client.open_by_url(GSHEET_URL)
+    tab_name = "Analytics_" + datetime.now().strftime("%d-%b-%Y")
+    headers = list(analytics_data.keys())
+    values = [str(v) if pd.notna(v) and v is not None else "N/A" for v in analytics_data.values()]
+    try:
+        worksheet = sh.worksheet(tab_name)
+        existing_records = worksheet.get_all_values()
+        if not existing_records:
+            worksheet.append_row(headers)
+        worksheet.append_row(values)
+    except gspread.exceptions.WorksheetNotFound:
+        worksheet = sh.add_worksheet(title=tab_name, rows="200", cols="25")
+        worksheet.append_row(headers)
+        worksheet.append_row(values)
+    return tab_name
+
+# Load & run initial audit
+db_df = load_db()
+if not db_df.empty:
+    db_df = run_hierarchical_audit(db_df)
+
+plot_template = "plotly_white"
 sync_gsheet_auto = st.sidebar.toggle("☁️ Auto-Sync to Google Sheets", value=True)
 
 # -------------------------------------------------------------------------
@@ -518,14 +626,16 @@ with st.expander("📥 Fetch Relay Settings from Google Sheet ('Form Responses 1
             with imp_col4:
                 st.metric("Matching Relay Rows", f"{len(df_to_import)} Feeders", f"Division: {sel_div_import}")
                 b_rep, b_app = st.columns(2)
-                if b_rep.button("⬇️ Load (Replace Table)", type="primary", use_container_width=True):
-                    save_db(df_to_import)
-                    st.success(f"Loaded {len(df_to_import)} rows for {sel_div_import}!")
+                if b_rep.button("⬇️ Load & Audit (Replace)", type="primary", use_container_width=True):
+                    audited = run_hierarchical_audit(df_to_import)
+                    save_db(audited)
+                    st.success(f"Loaded & audited {len(audited)} rows for {sel_div_import}!")
                     st.rerun()
-                if b_app.button("➕ Append to Table", use_container_width=True):
+                if b_app.button("➕ Append & Audit", use_container_width=True):
                     combined = pd.concat([db_df, df_to_import], ignore_index=True)
-                    save_db(combined)
-                    st.success(f"Appended {len(df_to_import)} rows!")
+                    audited = run_hierarchical_audit(combined)
+                    save_db(audited)
+                    st.success(f"Appended & audited {len(df_to_import)} rows!")
                     st.rerun()
         else:
             st.info(f"Tab `{selected_tab}` has no populated relay rows.")
@@ -535,7 +645,7 @@ with st.expander("📥 Fetch Relay Settings from Google Sheet ('Form Responses 1
 # --- SIDEBAR MANUAL INPUTS ---
 st.sidebar.header("1. Feeder & PTR Details")
 division = st.sidebar.text_input("Division Name (Target Sheet Tab)", placeholder="e.g. Chaurai", value="Chaurai")
-substation = st.sidebar.text_input("Substation Name", placeholder="e.g. BELKHEDA", value=None)
+substation = st.sidebar.text_input("Substation Name", placeholder="e.g. BINJHAWADA", value=None)
 feeder = st.sidebar.text_input("Feeder Name", placeholder="e.g. 11kv main", value=None)
 voltage_level = st.sidebar.selectbox("Voltage Level", ["132 kV", "33 kV", "11 kV"], index=2)
 ct_rating = st.sidebar.number_input("CT Rating (Primary Amps)", min_value=10.0, step=50.0, value=None)
@@ -576,7 +686,7 @@ if st.sidebar.button("💾 Add Relay to Database", type="primary"):
     else:
         new_row = enforce_float_dtypes(pd.DataFrame([{
             "Division": division.strip() if division else "General",
-            "Substation": substation.strip(),
+            "Substation": substation.strip().upper(),
             "Feeder": feeder.strip(),
             "Voltage": voltage_level,
             "CT (A)": float(ct_rating),
@@ -592,25 +702,54 @@ if st.sidebar.button("💾 Add Relay to Database", type="primary"):
             "EF TMS": round(float(ef_tms), 4) if ef_tms is not None else np.nan,
             "EF Inst (A)": float(ef_inst) if ef_inst is not None else np.nan
         }]))
-        updated_db = pd.concat([db_df, new_row], ignore_index=True)
+        updated_db = run_hierarchical_audit(pd.concat([db_df, new_row], ignore_index=True))
         save_db(updated_db)
-        st.sidebar.success("Added to local database!")
+        st.sidebar.success("Added & audited in local database!")
         
         if sync_gsheet_auto:
             try:
-                tab_created = sync_to_gsheet(new_row, mode="append", division_tab=division)
-                st.sidebar.success(f"☁️ Appended to Google Sheet tab: **{tab_created}**")
+                tab_created = sync_to_gsheet(updated_db[updated_db["Division"] == division.strip()], mode="overwrite", division_tab=division)
+                st.sidebar.success(f"☁️ Synced to Google Sheet tab: **{tab_created}**")
             except Exception as e:
                 st.sidebar.error(f"Google Sheet Sync Failed: {e}")
         st.rerun()
 
 st.divider()
 
-# --- DATABASE TABLE ---
+# --- HIGHLIGHTED COORDINATION AUDIT SUMMARY ---
+if not db_df.empty:
+    total_rows = len(db_df)
+    hs_fail_count = int(db_df["100ms HS Check"].astype(str).str.contains("FAIL", na=False).sum())
+    tms_fail_count = int(db_df["TMS Check"].astype(str).str.contains("FAIL", na=False).sum())
+
+    kpi1, kpi2, kpi3 = st.columns(3)
+    kpi1.metric("Total Relays Audited", f"{total_rows} Bays")
+    kpi2.metric("100ms High-Set FAIL Count", f"{hs_fail_count}", delta="Needs HS Reduction" if hs_fail_count > 0 else "All OK", delta_color="inverse" if hs_fail_count > 0 else "normal")
+    kpi3.metric("TMS Coordination FAIL Count", f"{tms_fail_count}", delta="Check Downstream TMS" if tms_fail_count > 0 else "All OK", delta_color="inverse" if tms_fail_count > 0 else "normal")
+
+    st.subheader("🚨 Substation Hierarchy Coordination Status (33kV In → PTR → 11kV PTR → Feeder)")
+    summary_cols = [
+        "Substation", "Hierarchy", "Feeder", "Upstream Ref",
+        "OC Pick-up (A)", "OC TMS", "OC Inst (A)", "Rec. HS <= (A)",
+        "100ms HS Check", "TMS Check", "Audit Note"
+    ]
+    styled_audit = (
+        db_df[summary_cols]
+        .style.apply(highlight_coordination_failures, axis=1)
+        .format({
+            "OC Pick-up (A)": "{:.2f}",
+            "OC TMS": "{:.4f}",
+            "OC Inst (A)": "{:.1f}",
+            "Rec. HS <= (A)": "{:.1f}",
+        }, na_rep="—")
+    )
+    st.dataframe(styled_audit, use_container_width=True)
+
+# --- DATABASE TABLE (EDITABLE) & MARGIN ANALYTICS ---
 col_table, col_calc = st.columns([2.2, 1])
 
 with col_table:
-    st.subheader("Coordination Database")
+    st.subheader("Coordination Database (Editable)")
     if not db_df.empty:
         db_df = enforce_float_dtypes(db_df)
         edited_df = st.data_editor(
@@ -629,11 +768,17 @@ with col_table:
                 "EF Pick-up (A)": st.column_config.NumberColumn("EF Pick-up (A)", format="%.2f", step=1.0),
                 "EF TMS": st.column_config.NumberColumn("EF TMS", min_value=0.005, max_value=5.0, step=0.005, format="%.4f"),
                 "EF Inst (A)": st.column_config.NumberColumn("EF Inst (A)", format="%.1f", step=10.0),
+                "Rec. HS <= (A)": st.column_config.NumberColumn("Rec. HS <= (A)", format="%.1f", disabled=True),
+                "Hierarchy": st.column_config.TextColumn("Hierarchy", disabled=True),
+                "Upstream Ref": st.column_config.TextColumn("Upstream Ref", disabled=True),
+                "100ms HS Check": st.column_config.TextColumn("100ms HS Check", disabled=True),
+                "TMS Check": st.column_config.TextColumn("TMS Check", disabled=True),
+                "Audit Note": st.column_config.TextColumn("Audit Note", disabled=True),
             }
         )
         
         btn_col1, btn_col2, btn_col3 = st.columns(3)
-        if btn_col1.button("🔄 Commit Table Changes", use_container_width=True):
+        if btn_col1.button("🔄 Commit & Re-Audit Changes", use_container_width=True):
             edited_df = enforce_float_dtypes(edited_df)
             for idx, r in edited_df.iterrows():
                 stats = calculate_ptr_ngr_and_sc(
@@ -641,12 +786,13 @@ with col_table:
                 )
                 edited_df.at[idx, "Max NGR EF (A)"] = stats["max_ef_current_A"]
 
-            save_db(edited_df)
-            st.success("Local CSV database updated!")
+            audited_df = run_hierarchical_audit(edited_df)
+            save_db(audited_df)
+            st.success("Database updated & 100ms/TMS audit refreshed!")
             if sync_gsheet_auto:
                 try:
                     synced_tabs = []
-                    for div_name, grp in edited_df.groupby(edited_df["Division"].fillna("General")):
+                    for div_name, grp in audited_df.groupby(audited_df["Division"].fillna("General")):
                         t_name = sync_to_gsheet(grp, mode="overwrite", division_tab=div_name)
                         synced_tabs.append(t_name)
                     st.success(f"☁️ Synced to Division tab(s): **{', '.join(synced_tabs)}**")
@@ -656,10 +802,10 @@ with col_table:
             
         if btn_col2.button("📤 Save to Google Sheet (Division Tabs)", type="secondary", use_container_width=True):
             try:
-                edited_df = enforce_float_dtypes(edited_df)
+                audited_df = run_hierarchical_audit(enforce_float_dtypes(edited_df))
                 with st.spinner("Uploading to Google Sheets by Division tab..."):
                     synced_tabs = []
-                    for div_name, grp in edited_df.groupby(edited_df["Division"].fillna("General")):
+                    for div_name, grp in audited_df.groupby(audited_df["Division"].fillna("General")):
                         t_name = sync_to_gsheet(grp, mode="overwrite", division_tab=div_name)
                         synced_tabs.append(t_name)
                 st.success(f"✅ Saved to Division tab(s): **{', '.join(synced_tabs)}**!")
@@ -675,7 +821,7 @@ with col_table:
 # --- MARGIN ANALYTICS & HIGH-SET CALCULATOR ---
 with col_calc:
     st.subheader("🔍 Margin Analytics")
-    st.markdown("Calculate safe High-Set constraints based on Math Limits, Upstream Ceilings & PTR NGR.")
+    st.markdown("Check any specific Upstream → Downstream relay pair.")
     
     if not db_df.empty and len(db_df) >= 2:
         relay_options = [f"{row['Substation']} - {row['Feeder']} ({row['Voltage']})" for _, row in db_df.iterrows()]
@@ -721,7 +867,7 @@ with col_calc:
                 if limit_oc and limit_ef > limit_oc:
                     practical_limit_ef = limit_oc
                     st.error(f"**Required Setting:** Set EF High-Set <= **{practical_limit_ef:.0f} A**")
-                    st.caption("*(EF constrained mathematically/NGR, but further capped by practical OC limit).*")
+                    st.caption("*(EF constrained further by practical OC limit).*")
                     st.session_state['hs_limit_ef'] = practical_limit_ef
                     limit_ef = practical_limit_ef
                 else:
@@ -732,7 +878,6 @@ with col_calc:
                 st.warning(msg_ef)
                 
             st.session_state['hs_down_v'] = parse_voltage(down_row["Voltage"])
-            
             st.session_state['last_analytics'] = {
                 "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "Division": up_row.get("Division", ""),
@@ -759,7 +904,6 @@ with col_calc:
                     st.success(f"✅ Saved calculations to **{analytics_tab}**!")
                 except Exception as e:
                     st.error(f"❌ Failed to save analytics: {e}")
-            
     else:
         st.warning("Load or save at least two relays to the database to use this feature.")
 
@@ -768,7 +912,6 @@ st.divider()
 # --- MULTI-CURVE PLOTTING ---
 st.subheader("TCC Coordination Plot")
 if not db_df.empty:
-    
     colA, colB = st.columns([1, 3])
     plot_base_str = colA.selectbox("Chart Base Voltage (For visual grading)", ["11 kV", "33 kV", "132 kV"], index=0)
     plot_element = colB.radio("Element to Plot", ["Phase Overcurrent (OC)", "Earth Fault (EF)"], horizontal=True)
@@ -802,9 +945,7 @@ if not db_df.empty:
         elif fault_type_key == "OC" and row_ptr_stats["max_3ph_sc_A"]:
             max_phys_base = row_ptr_stats["max_3ph_sc_A"] * (row_v_val / base_v_val)
 
-        x_vals = []
-        y_vals = []
-        
+        x_vals, y_vals = [], []
         inst_val_base = float(inst_val) * (row_v_val / base_v_val) if pd.notna(inst_val) and float(inst_val) > 0 else None
 
         for fc_base in base_plot_currents:
@@ -812,10 +953,8 @@ if not db_df.empty:
                 continue
             if inst_val_base and fc_base > inst_val_base:
                 continue 
-                
             fc_relay = fc_base * (base_v_val / row_v_val)
             t_idmt = calc_time(fc_relay, pu_val, tms_val, c_const)
-            
             if not np.isnan(t_idmt):
                 x_vals.append(fc_base)
                 y_vals.append(t_idmt)
@@ -824,52 +963,37 @@ if not db_df.empty:
         if inst_val_base and inst_val_base <= upper_plot_bound:
             t_idmt_at_inst = calc_time(inst_val_base * (base_v_val / row_v_val), pu_val, tms_val, c_const)
             if not np.isnan(t_idmt_at_inst):
-                x_vals.append(inst_val_base)
-                y_vals.append(t_idmt_at_inst) 
-                x_vals.append(inst_val_base)
-                y_vals.append(0.03) 
-                x_vals.append(upper_plot_bound)
-                y_vals.append(0.03)
+                x_vals.extend([inst_val_base, inst_val_base, upper_plot_bound])
+                y_vals.extend([t_idmt_at_inst, 0.03, 0.03])
 
         if fault_type_key == "EF" and max_phys_base:
             fig.add_vline(
-                x=max_phys_base,
-                line_dash="dot",
-                line_color="purple",
+                x=max_phys_base, line_dash="dot", line_color="purple",
                 annotation_text=f" {row['Feeder']} NGR Max: {max_phys_base:.0f}A",
                 annotation_position="bottom right"
             )
 
         fig.add_trace(go.Scatter(
-            x=x_vals, 
-            y=y_vals, 
-            mode='lines', 
-            name=f'{row["Substation"]} - {row["Feeder"]} ({row["Voltage"]})',
+            x=x_vals, y=y_vals, mode='lines', 
+            name=f'{row["Substation"]} | {row["Feeder"]} ({row["Voltage"]})',
             hovertemplate="Fault: %{x:.0f} A<br>Time: %{y:.3f} s<extra></extra>"
         ))
 
     limit_key = 'hs_limit_oc' if fault_type_key == "OC" else 'hs_limit_ef'
     if limit_key in st.session_state:
         hs_limit_base = st.session_state[limit_key] * (st.session_state['hs_down_v'] / base_v_val)
-        
         fig.add_vline(
-            x=hs_limit_base, 
-            line_dash="dash", 
-            line_color="red", 
+            x=hs_limit_base, line_dash="dash", line_color="red", 
             annotation_text=f" Rec. {fault_type_key} High-Set Limit", 
-            annotation_position="top right",
-            annotation_font_color="red"
+            annotation_position="top right", annotation_font_color="red"
         )
 
     fig.update_layout(
         template=plot_template,
         xaxis_title=f"Fault Current (Amps) - Referred to {plot_base_str} Base",
         yaxis_title="Operating Time (Seconds)",
-        yaxis_type="log",
-        xaxis_type="log",
-        hovermode="x unified",
-        height=700,
-        legend=dict(yanchor="top", y=0.99, xanchor="right", x=0.99, bgcolor="rgba(0,0,0,0.5)")
+        yaxis_type="log", xaxis_type="log",
+        hovermode="x unified", height=700,
+        legend=dict(yanchor="top", y=0.99, xanchor="right", x=0.99, bgcolor="rgba(255,255,255,0.8)")
     )
-    
     st.plotly_chart(fig, use_container_width=True)
