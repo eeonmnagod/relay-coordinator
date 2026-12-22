@@ -14,9 +14,32 @@ st.set_page_config(page_title="DISCOM Relay Coordination", layout="wide")
 
 st.title("⚡ Protection Relay Time Grading (OC & EF)")
 st.markdown("""
-**Guided Hierarchical Entry & Audit Mode (33kV In → 33kV Outgoing / 33kV PTR → 11kV Main PTR → 11kV Feeders):** 
-Enforces the "Hard Ceiling Rule" with explicit **Upstream / Downstream** parent linking so multi-PTR substations (e.g., PTR-1, PTR-2) are graded independently.
+**Hierarchical Constraint Mode (MPPTCL Source → 33kV In → 33kV Outgoing / 33kV PTR → 11kV Main PTR → 11kV Feeders):** 
+Enforces the "Hard Ceiling Rule" with **MPPTCL 132/33 kV Parent Substation** defaults (`400/1A CT`, `OC 75% = 300A`, `EF 20% = 80A`, `1.3 Sec`, `TMS 0.1000`) and per-substation upstream linking for substations sharing the same 33kV line.
 """)
+
+# --- MPPTCL DEFAULT SOURCE RELAY CONSTANTS ---
+MPPTCL_DEFAULT_LABEL = "MPPTCL Default (33kV Source | 400/1A | OC 300A, EF 80A | 1.3s | TMS 0.1000)"
+MPPTCL_DEFAULT_RELAY = {
+    "Division": "MPPTCL",
+    "Substation": "MPPTCL_132KV_SS",
+    "Feeder": "33kV Source Incomer (MPPTCL)",
+    "Voltage": "33 kV",
+    "CT (A)": 400.0,
+    "Curve": "1.3 Sec curve",
+    "PTR MVA": np.nan,
+    "PTR %Z": np.nan,
+    "PTR NGR (Ohms)": np.nan,
+    "Max NGR EF (A)": np.nan,
+    "OC Pick-up (A)": 300.0,   # 75% of 400A
+    "OC TMS": 0.1000,
+    "OC Inst (A)": np.nan,
+    "EF Pick-up (A)": 80.0,    # 20% of 400A
+    "EF TMS": 0.1000,
+    "EF Inst (A)": np.nan,
+    "Hierarchy": "0. 132kV Source",
+    "Parent Relay": "Root / Source",
+}
 
 # --- DATABASE & GOOGLE SHEETS LOGIC ---
 DATA_FILE = "discom_relay_database.csv"
@@ -139,7 +162,6 @@ def parse_voltage(v_str):
         return 11.0
 
 def classify_hierarchy_level(voltage_str, feeder_name, explicit_tier=None):
-    """Uses explicit tier if selected in the guided sidebar; otherwise infers from name & voltage."""
     if explicit_tier and str(explicit_tier).strip():
         tier_map = {
             "0. 132kV Source": 0,
@@ -298,16 +320,37 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
 
     return final_limit, math_limit, ceiling_limit, physical_ceiling, trans_ratio, msg
 
-def run_hierarchical_audit(df, margin_sec=0.100):
+def resolve_external_upstream_row(ss_upstream_map, ss_name, full_df):
+    """Returns the selected upstream source row (MPPTCL Default or another substation's 33kV relay)."""
+    choice = ss_upstream_map.get(ss_name, MPPTCL_DEFAULT_LABEL)
+    if choice == MPPTCL_DEFAULT_LABEL or not choice:
+        return pd.Series(MPPTCL_DEFAULT_RELAY), "MPPTCL 33kV Source (400/1A)"
+
+    # Parse format "SUBSTATION | FEEDER (VOLTAGE)"
+    if " | " in choice:
+        target_ss, rest = choice.split(" | ", 1)
+        target_fdr = rest.rsplit(" (", 1)[0].strip()
+        match = full_df[
+            (full_df["Substation"].astype(str).str.upper() == target_ss.strip().upper()) &
+            (full_df["Feeder"].astype(str).str.strip() == target_fdr)
+        ]
+        if not match.empty:
+            r = match.iloc[0]
+            return r, f"{r['Substation']} - {r['Feeder']} ({r['Voltage']})"
+
+    return pd.Series(MPPTCL_DEFAULT_RELAY), "MPPTCL 33kV Source (400/1A)"
+
+def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
     """
-    Audits relays by Substation.
-    - If a relay has an explicit `Parent Relay` set (via the guided Upstream/Downstream entry),
-      it grades strictly against that exact parent relay (keeping PTR-1 and PTR-2 independent).
-    - Otherwise (e.g., imported from Google Form Responses), it falls back to tier inference.
+    Audits relays by Substation with cross-substation 33kV line support:
+    - Within a substation, grades against explicit `Parent Relay` or immediate upstream tier.
+    - For each substation's top-level relay (e.g., 33kV Incoming), grades against the
+      substation's selected Upstream 33kV Source (defaults to MPPTCL 400/1A OC 75% EF 20% 1.3s TMS 0.100).
     """
     if df is None or df.empty:
         return enforce_float_dtypes(pd.DataFrame(columns=COLUMNS))
 
+    ss_upstream_map = ss_upstream_map or {}
     work_df = enforce_float_dtypes(df.copy())
     work_df["_tier_num"] = 4
 
@@ -323,7 +366,7 @@ def run_hierarchical_audit(df, margin_sec=0.100):
         work_df.at[idx, "100ms HS Check"] = "N/A"
         work_df.at[idx, "Rec. HS <= (A)"] = np.nan
         work_df.at[idx, "TMS Check"] = "PASS"
-        work_df.at[idx, "Audit Note"] = "Top-level relay (no upstream in S/S)."
+        work_df.at[idx, "Audit Note"] = "Top-level relay."
 
     work_df = work_df.sort_values(by=["Substation", "_tier_num", "Feeder"]).reset_index(drop=True)
 
@@ -339,25 +382,35 @@ def run_hierarchical_audit(df, margin_sec=0.100):
                 work_df.at[idx, "Audit Note"] = "Missing or invalid OC TMS."
                 continue
 
-            # 1. Try explicit Parent Relay link first
             parent_name = str(row.get("Parent Relay", "")).strip()
             up_row = None
+            up_label = ""
+
+            # 1. Explicit local Parent Relay inside same substation
             if parent_name and parent_name != "Root / Source":
                 match = grp[grp["Feeder"].astype(str).str.strip() == parent_name]
                 if not match.empty:
                     up_row = match.iloc[0]
+                    up_label = f"{up_row['Feeder']} ({up_row['Voltage']})"
 
-            # 2. Fallback to tier hierarchy if no explicit parent link was set
+            # 2. Implicit immediate upstream tier inside same substation
             if up_row is None:
                 upstream_candidates = grp[grp["_tier_num"] < curr_tier]
                 if not upstream_candidates.empty:
                     immediate_up_tier = upstream_candidates["_tier_num"].max()
                     up_row = upstream_candidates[upstream_candidates["_tier_num"] == immediate_up_tier].iloc[0]
+                    up_label = f"{up_row['Feeder']} ({up_row['Voltage']})"
 
+            # 3. Cross-substation / MPPTCL Default source for top-level relay of this substation
             if up_row is None:
-                continue
+                if str(row.get("Division", "")).upper() == "MPPTCL":
+                    work_df.at[idx, "Upstream Ref"] = "MPPTCL Grid Source"
+                    work_df.at[idx, "100ms HS Check"] = "SOURCE"
+                    work_df.at[idx, "Audit Note"] = "MPPTCL reference source relay (400/1A, OC 300A, EF 80A, 1.3s, TMS 0.1000)."
+                    continue
+                up_row, up_label = resolve_external_upstream_row(ss_upstream_map, ss_name, work_df)
 
-            work_df.at[idx, "Upstream Ref"] = f"{up_row['Feeder']} ({up_row['Voltage']})"
+            work_df.at[idx, "Upstream Ref"] = up_label
 
             up_tms = pd.to_numeric(up_row.get("OC TMS"), errors="coerce")
             final_limit, math_limit, ceil_limit, phys_limit, t_ratio, msg = calculate_high_set_limit(
@@ -408,6 +461,8 @@ def highlight_coordination_failures(row):
     tms_status = str(row.get("TMS Check", ""))
     if "FAIL" in hs_status or "FAIL" in tms_status:
         return ["background-color: #ffebee; color: #b71c1c; font-weight: 500;"] * len(row)
+    elif hs_status == "SOURCE":
+        return ["background-color: #e3f2fd; color: #0d47a1; font-weight: 500;"] * len(row)
     elif "PASS" in hs_status and "PASS" in tms_status:
         return ["background-color: #e8f5e9; color: #1b5e20;"] * len(row)
     return [""] * len(row)
@@ -437,7 +492,7 @@ def fetch_and_parse_sheet_tab(tab_name):
             if col not in df_saved.columns:
                 df_saved[col] = np.nan if col in FLOAT_COLUMNS else ""
         df_saved["Division"] = df_saved["Division"].replace("", tab_name).fillna(tab_name)
-        return run_hierarchical_audit(enforce_float_dtypes(df_saved))
+        return enforce_float_dtypes(df_saved)
 
     def coalesce_row_by_keywords(r_padded, keywords, exclude=None):
         exclude = exclude or []
@@ -531,7 +586,7 @@ def fetch_and_parse_sheet_tab(tab_name):
             "Parent Relay": ""
         })
 
-    return run_hierarchical_audit(enforce_float_dtypes(pd.DataFrame(parsed_records, columns=BASE_COLUMNS + ["Parent Relay"])))
+    return enforce_float_dtypes(pd.DataFrame(parsed_records, columns=BASE_COLUMNS + ["Parent Relay"]))
 
 def sanitize_tab_name(raw_name):
     if not raw_name or pd.isna(raw_name) or str(raw_name).strip() == "":
@@ -580,18 +635,18 @@ def sync_analytics_to_gsheet(analytics_data):
         worksheet.append_row(values)
     return tab_name
 
-# Load & run initial audit
-db_df = load_db()
-if not db_df.empty:
-    db_df = run_hierarchical_audit(db_df)
-
-# --- GUIDED WORKFLOW SESSION DEFAULTS ---
+# --- SESSION STATE DEFAULTS ---
 if "wf_role" not in st.session_state:
     st.session_state["wf_role"] = "1. 33kV Incoming"
 if "wf_voltage" not in st.session_state:
     st.session_state["wf_voltage"] = "33 kV"
 if "wf_parent" not in st.session_state:
     st.session_state["wf_parent"] = "Root / Source"
+if "ss_upstream_map" not in st.session_state:
+    st.session_state["ss_upstream_map"] = {}
+
+# Load DB
+db_df = load_db()
 
 plot_template = "plotly_white"
 sync_gsheet_auto = st.sidebar.toggle("☁️ Auto-Sync to Google Sheets", value=True)
@@ -642,13 +697,13 @@ with st.expander("📥 Fetch Relay Settings from Google Sheet ('Form Responses 1
                 st.metric("Matching Relay Rows", f"{len(df_to_import)} Feeders", f"Division: {sel_div_import}")
                 b_rep, b_app = st.columns(2)
                 if b_rep.button("⬇️ Load & Audit (Replace)", type="primary", use_container_width=True):
-                    audited = run_hierarchical_audit(df_to_import)
+                    audited = run_hierarchical_audit(df_to_import, st.session_state["ss_upstream_map"])
                     save_db(audited)
                     st.success(f"Loaded & audited {len(audited)} rows for {sel_div_import}!")
                     st.rerun()
                 if b_app.button("➕ Append & Audit", use_container_width=True):
                     combined = pd.concat([db_df, df_to_import], ignore_index=True)
-                    audited = run_hierarchical_audit(combined)
+                    audited = run_hierarchical_audit(combined, st.session_state["ss_upstream_map"])
                     save_db(audited)
                     st.success(f"Appended & audited {len(df_to_import)} rows!")
                     st.rerun()
@@ -657,13 +712,50 @@ with st.expander("📥 Fetch Relay Settings from Google Sheet ('Form Responses 1
     except Exception as e:
         st.warning(f"⚠️ Could not connect to Google Sheet to fetch data: {e}")
 
+# -------------------------------------------------------------------------
+# PER-SUBSTATION UPSTREAM 33kV SOURCE LINKER (MPPTCL DEFAULT OR PARENT S/S)
+# -------------------------------------------------------------------------
+if not db_df.empty:
+    with st.expander("🔗 Link Each Substation to Its Upstream 33kV Source (MPPTCL Default / Parent Substation)", expanded=True):
+        st.caption(
+            "Default MPPTCL 132/33 kV Source: **CT 400/1A** | **OC 75% (300 A), 1.3 Sec, TMS 0.1000** | "
+            "**EF 20% (80 A), 1.3 Sec, TMS 0.1000**. Select a different upstream 33kV relay for substations fed via another 33/11kV substation."
+        )
+        all_ss = sorted([s for s in db_df["Substation"].dropna().unique().tolist() if str(s).strip()])
+        # Candidate upstream 33kV/132kV relays across ALL loaded substations
+        candidate_33kv_relays = [
+            f"{r['Substation']} | {r['Feeder']} ({r['Voltage']})"
+            for _, r in db_df.iterrows()
+            if parse_voltage(r.get("Voltage", "11 kV")) >= 30
+        ]
+
+        cols_map = st.columns(min(3, max(1, len(all_ss))))
+        for i, ss_name in enumerate(all_ss):
+            if ss_name == "MPPTCL_132KV_SS":
+                continue
+            ss_options = [MPPTCL_DEFAULT_LABEL] + [
+                opt for opt in candidate_33kv_relays if not opt.startswith(f"{ss_name} | ")
+            ]
+            current_choice = st.session_state["ss_upstream_map"].get(ss_name, MPPTCL_DEFAULT_LABEL)
+            default_idx = ss_options.index(current_choice) if current_choice in ss_options else 0
+            with cols_map[i % len(cols_map)]:
+                chosen = st.selectbox(
+                    f"Upstream Source for **{ss_name}**",
+                    ss_options,
+                    index=default_idx,
+                    key=f"upstream_map_{ss_name}"
+                )
+                st.session_state["ss_upstream_map"][ss_name] = chosen
+
+    # Run audit with the active per-substation upstream mappings
+    db_df = run_hierarchical_audit(db_df, st.session_state["ss_upstream_map"])
+
 # --- SIDEBAR: GUIDED UPSTREAM / DOWNSTREAM RELAY ENTRY ---
 st.sidebar.header("1. Division & Substation")
 division = st.sidebar.text_input("Division Name (Target Sheet Tab)", value="Chaurai")
 substation = st.sidebar.text_input("Substation Name", placeholder="e.g. Chaurai", value="CHAURAI")
 substation_clean = substation.strip().upper() if substation else ""
 
-# Existing relays for this substation to offer as Parent / Reference choices
 existing_ss_df = db_df[db_df["Substation"].astype(str).str.upper() == substation_clean] if (not db_df.empty and substation_clean) else pd.DataFrame()
 existing_feeders = existing_ss_df["Feeder"].dropna().astype(str).tolist() if not existing_ss_df.empty else []
 
@@ -695,7 +787,7 @@ if existing_feeders:
     )
 else:
     entry_direction = "New Root / Start of Substation"
-    st.sidebar.info("Start with **33kV Incoming** for this substation.")
+    st.sidebar.info("Start with **33kV Incoming** for this substation (graded against MPPTCL Default or selected upstream S/S).")
 
 if entry_direction != "New Root / Start of Substation" and existing_feeders:
     default_p_idx = existing_feeders.index(st.session_state["wf_parent"]) if st.session_state["wf_parent"] in existing_feeders else (len(existing_feeders) - 1)
@@ -710,7 +802,6 @@ else:
 default_role_idx = ROLE_OPTIONS.index(st.session_state["wf_role"]) if st.session_state["wf_role"] in ROLE_OPTIONS else 0
 relay_role = st.sidebar.selectbox("Relay Protection Stage", ROLE_OPTIONS, index=default_role_idx)
 
-# Quick branch shortcut button when adding another PTR bank
 if existing_feeders:
     incoming_candidates = [
         r["Feeder"] for _, r in existing_ss_df.iterrows()
@@ -788,15 +879,13 @@ if st.sidebar.button("💾 Save Relay & Advance Step", type="primary"):
 
         combined_df = pd.concat([db_df, new_row], ignore_index=True)
 
-        # If entered as Upstream of an existing relay, re-link that selected child relay to this new parent
         if entry_direction == "Upstream (New parent above selected relay)" and ref_relay_name != "Root / Source":
             mask = (combined_df["Substation"] == substation_clean) & (combined_df["Feeder"] == ref_relay_name)
             combined_df.loc[mask, "Parent Relay"] = feeder_clean
 
-        updated_db = run_hierarchical_audit(combined_df)
+        updated_db = run_hierarchical_audit(combined_df, st.session_state["ss_upstream_map"])
         save_db(updated_db)
 
-        # Advance guided workflow to the logical next step
         if relay_role == "1. 33kV Incoming":
             st.session_state["wf_role"] = "2b. 33kV PTR Protection"
             st.session_state["wf_parent"] = feeder_clean
@@ -807,7 +896,6 @@ if st.sidebar.button("💾 Save Relay & Advance Step", type="primary"):
             st.session_state["wf_role"] = "4. 11kV Feeder"
             st.session_state["wf_parent"] = feeder_clean
         elif relay_role == "4. 11kV Feeder":
-            # Stay on 11kV Feeder under the same 11kV Main PTR
             st.session_state["wf_role"] = "4. 11kV Feeder"
             st.session_state["wf_parent"] = parent_to_save
         else:
@@ -836,7 +924,7 @@ if not db_df.empty:
     kpi2.metric("100ms High-Set FAIL Count", f"{hs_fail_count}", delta="Needs HS Reduction" if hs_fail_count > 0 else "All OK", delta_color="inverse" if hs_fail_count > 0 else "normal")
     kpi3.metric("TMS Coordination FAIL Count", f"{tms_fail_count}", delta="Check Downstream TMS" if tms_fail_count > 0 else "All OK", delta_color="inverse" if tms_fail_count > 0 else "normal")
 
-    st.subheader("🚨 Substation Hierarchy Coordination Status (33kV In → PTR → 11kV Main PTR → 11kV Feeders)")
+    st.subheader("🚨 Substation Hierarchy Coordination Status (MPPTCL Source → 33kV In → PTR → 11kV Main PTR → 11kV Feeders)")
     summary_cols = [
         "Substation", "Hierarchy", "Feeder", "Upstream Ref",
         "OC Pick-up (A)", "OC TMS", "OC Inst (A)", "Rec. HS <= (A)",
@@ -896,7 +984,7 @@ with col_table:
                 )
                 edited_df.at[idx, "Max NGR EF (A)"] = stats["max_ef_current_A"]
 
-            audited_df = run_hierarchical_audit(edited_df)
+            audited_df = run_hierarchical_audit(edited_df, st.session_state["ss_upstream_map"])
             save_db(audited_df)
             st.success("Database updated & 100ms/TMS audit refreshed!")
             if sync_gsheet_auto:
@@ -912,7 +1000,7 @@ with col_table:
             
         if btn_col2.button("📤 Save to Google Sheet (Division Tabs)", type="secondary", use_container_width=True):
             try:
-                audited_df = run_hierarchical_audit(enforce_float_dtypes(edited_df))
+                audited_df = run_hierarchical_audit(enforce_float_dtypes(edited_df), st.session_state["ss_upstream_map"])
                 with st.spinner("Uploading to Google Sheets by Division tab..."):
                     synced_tabs = []
                     for div_name, grp in audited_df.groupby(audited_df["Division"].fillna("General")):
@@ -926,6 +1014,7 @@ with col_table:
             save_db(pd.DataFrame(columns=COLUMNS))
             st.session_state["wf_role"] = "1. 33kV Incoming"
             st.session_state["wf_parent"] = "Root / Source"
+            st.session_state["ss_upstream_map"] = {}
             st.rerun()
     else:
         st.info("Start in the left sidebar by entering the **33kV Incoming** relay, or expand the Google Sheet importer above.")
@@ -933,19 +1022,24 @@ with col_table:
 # --- MARGIN ANALYTICS & HIGH-SET CALCULATOR ---
 with col_calc:
     st.subheader("🔍 Margin Analytics")
-    st.markdown("Check any specific Upstream → Downstream relay pair.")
+    st.markdown("Check any specific Upstream → Downstream relay pair (including MPPTCL Default).")
     
-    if not db_df.empty and len(db_df) >= 2:
-        relay_options = [f"{row['Substation']} - {row['Feeder']} ({row['Voltage']})" for _, row in db_df.iterrows()]
+    if not db_df.empty:
+        relay_options = [MPPTCL_DEFAULT_LABEL] + [
+            f"{row['Substation']} - {row['Feeder']} ({row['Voltage']})" for _, row in db_df.iterrows()
+        ]
         
         up_selection = st.selectbox("Select Upstream Relay", relay_options, index=0)
-        down_selection = st.selectbox("Select Downstream Relay", relay_options, index=1)
+        down_selection = st.selectbox("Select Downstream Relay", relay_options[1:], index=0)
         
         if st.button("Calculate High-Set Limits", type="primary"):
-            up_idx = relay_options.index(up_selection)
-            down_idx = relay_options.index(down_selection)
-            
-            up_row = db_df.iloc[up_idx]
+            if up_selection == MPPTCL_DEFAULT_LABEL:
+                up_row = pd.Series(MPPTCL_DEFAULT_RELAY)
+            else:
+                up_idx = relay_options.index(up_selection) - 1
+                up_row = db_df.iloc[up_idx]
+
+            down_idx = relay_options.index(down_selection) - 1
             down_row = db_df.iloc[down_idx]
             
             limit_oc, math_oc, ceil_oc, phys_oc, t_ratio, msg_oc = calculate_high_set_limit(up_row, down_row, fault_type="OC")
@@ -992,7 +1086,7 @@ with col_calc:
             st.session_state['hs_down_v'] = parse_voltage(down_row["Voltage"])
             st.session_state['last_analytics'] = {
                 "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "Division": up_row.get("Division", ""),
+                "Division": down_row.get("Division", ""),
                 "Upstream Relay": up_selection,
                 "Downstream Relay": down_selection,
                 "PTR NGR (Ohms)": up_row.get("PTR NGR (Ohms)", ""),
@@ -1017,22 +1111,43 @@ with col_calc:
                 except Exception as e:
                     st.error(f"❌ Failed to save analytics: {e}")
     else:
-        st.warning("Load or save at least two relays to the database to use this feature.")
+        st.warning("Load or save at least one relay to the database to compare against MPPTCL Default.")
 
 st.divider()
 
 # --- MULTI-CURVE PLOTTING ---
 st.subheader("TCC Coordination Plot")
 if not db_df.empty:
-    colA, colB = st.columns([1, 3])
-    plot_base_str = colA.selectbox("Chart Base Voltage (For visual grading)", ["11 kV", "33 kV", "132 kV"], index=0)
+    colA, colB, colC = st.columns([1, 2, 1])
+    plot_base_str = colA.selectbox("Chart Base Voltage (For visual grading)", ["11 kV", "33 kV", "132 kV"], index=1)
     plot_element = colB.radio("Element to Plot", ["Phase Overcurrent (OC)", "Earth Fault (EF)"], horizontal=True)
+    show_mpptcl_curve = colC.checkbox("Overlay MPPTCL Source Curve", value=True)
     
     base_v_val = parse_voltage(plot_base_str)
     fault_type_key = "OC" if "OC" in plot_element else "EF"
     
     fig = go.Figure()
     base_plot_currents = np.logspace(np.log10(10), np.log10(25000), 1000) 
+
+    # Optional MPPTCL Reference Curve overlay
+    if show_mpptcl_curve:
+        m_row = MPPTCL_DEFAULT_RELAY
+        m_v = parse_voltage(m_row["Voltage"])
+        m_pu = float(m_row[f"{fault_type_key} Pick-up (A)"])
+        m_tms = float(m_row[f"{fault_type_key} TMS"])
+        m_c = CURVE_CONSTANTS[m_row["Curve"]]
+        mx, my = [], []
+        for fc_base in base_plot_currents:
+            t_m = calc_time(fc_base * (base_v_val / m_v), m_pu, m_tms, m_c)
+            if not np.isnan(t_m):
+                mx.append(fc_base)
+                my.append(t_m)
+        fig.add_trace(go.Scatter(
+            x=mx, y=my, mode='lines',
+            line=dict(color='#0d47a1', width=3, dash='dash'),
+            name=f'MPPTCL Default Source (33kV | {fault_type_key} {m_pu:.0f}A, TMS {m_tms:.3f})',
+            hovertemplate="Fault: %{x:.0f} A<br>Time: %{y:.3f} s<extra></extra>"
+        ))
     
     for _, row in db_df.iterrows():
         row_v_val = parse_voltage(row["Voltage"])
