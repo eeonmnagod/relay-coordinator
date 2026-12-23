@@ -65,12 +65,17 @@ FLOAT_COLUMNS = [
     "EF Pick-up (A)", "EF TMS", "EF Inst (A)", "Rec. HS <= (A)"
 ]
 
+TEXT_COLUMNS = [c for c in COLUMNS if c not in FLOAT_COLUMNS]
+
 def enforce_float_dtypes(df):
+    """Ensures numeric columns are float64 and text/audit columns are object (prevents LossySetitemError)."""
     for col in COLUMNS:
         if col not in df.columns:
             df[col] = np.nan if col in FLOAT_COLUMNS else ""
     for f_col in FLOAT_COLUMNS:
         df[f_col] = pd.to_numeric(df[f_col], errors="coerce").astype("float64")
+    for t_col in TEXT_COLUMNS:
+        df[t_col] = df[t_col].fillna("").astype(str).astype(object)
     return df[COLUMNS]
 
 def load_db():
@@ -326,7 +331,6 @@ def resolve_external_upstream_row(ss_upstream_map, ss_name, full_df):
     if choice == MPPTCL_DEFAULT_LABEL or not choice:
         return pd.Series(MPPTCL_DEFAULT_RELAY), "MPPTCL 33kV Source (400/1A)"
 
-    # Parse format "SUBSTATION | FEEDER (VOLTAGE)"
     if " | " in choice:
         target_ss, rest = choice.split(" | ", 1)
         target_fdr = rest.rsplit(" (", 1)[0].strip()
@@ -342,16 +346,16 @@ def resolve_external_upstream_row(ss_upstream_map, ss_name, full_df):
 
 def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
     """
-    Audits relays by Substation with cross-substation 33kV line support:
-    - Within a substation, grades against explicit `Parent Relay` or immediate upstream tier.
-    - For each substation's top-level relay (e.g., 33kV Incoming), grades against the
-      substation's selected Upstream 33kV Source (defaults to MPPTCL 400/1A OC 75% EF 20% 1.3s TMS 0.100).
+    Audits relays by Substation with cross-substation 33kV line support.
+    Explicitly casts TEXT_COLUMNS to object to prevent pandas LossySetitemError.
     """
     if df is None or df.empty:
         return enforce_float_dtypes(pd.DataFrame(columns=COLUMNS))
 
     ss_upstream_map = ss_upstream_map or {}
     work_df = enforce_float_dtypes(df.copy())
+    for t_col in TEXT_COLUMNS:
+        work_df[t_col] = work_df[t_col].fillna("").astype(object)
     work_df["_tier_num"] = 4
 
     for idx, row in work_df.iterrows():
@@ -359,7 +363,7 @@ def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
             row.get("Voltage", "11 kV"), row.get("Feeder", ""), row.get("Hierarchy", "")
         )
         work_df.at[idx, "_tier_num"] = t_num
-        work_df.at[idx, "Hierarchy"] = t_label
+        work_df.at[idx, "Hierarchy"] = str(t_label)
         if pd.isna(row.get("Parent Relay")):
             work_df.at[idx, "Parent Relay"] = ""
         work_df.at[idx, "Upstream Ref"] = "Root / Source"
@@ -410,7 +414,7 @@ def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
                     continue
                 up_row, up_label = resolve_external_upstream_row(ss_upstream_map, ss_name, work_df)
 
-            work_df.at[idx, "Upstream Ref"] = up_label
+            work_df.at[idx, "Upstream Ref"] = str(up_label)
 
             up_tms = pd.to_numeric(up_row.get("OC TMS"), errors="coerce")
             final_limit, math_limit, ceil_limit, phys_limit, t_ratio, msg = calculate_high_set_limit(
@@ -722,7 +726,6 @@ if not db_df.empty:
             "**EF 20% (80 A), 1.3 Sec, TMS 0.1000**. Select a different upstream 33kV relay for substations fed via another 33/11kV substation."
         )
         all_ss = sorted([s for s in db_df["Substation"].dropna().unique().tolist() if str(s).strip()])
-        # Candidate upstream 33kV/132kV relays across ALL loaded substations
         candidate_33kv_relays = [
             f"{r['Substation']} | {r['Feeder']} ({r['Voltage']})"
             for _, r in db_df.iterrows()
@@ -747,7 +750,6 @@ if not db_df.empty:
                 )
                 st.session_state["ss_upstream_map"][ss_name] = chosen
 
-    # Run audit with the active per-substation upstream mappings
     db_df = run_hierarchical_audit(db_df, st.session_state["ss_upstream_map"])
 
 # --- SIDEBAR: GUIDED UPSTREAM / DOWNSTREAM RELAY ENTRY ---
@@ -1129,7 +1131,6 @@ if not db_df.empty:
     fig = go.Figure()
     base_plot_currents = np.logspace(np.log10(10), np.log10(25000), 1000) 
 
-    # Optional MPPTCL Reference Curve overlay
     if show_mpptcl_curve:
         m_row = MPPTCL_DEFAULT_RELAY
         m_v = parse_voltage(m_row["Voltage"])
@@ -1224,4 +1225,3 @@ if not db_df.empty:
         legend=dict(yanchor="top", y=0.99, xanchor="right", x=0.99, bgcolor="rgba(255,255,255,0.8)")
     )
     st.plotly_chart(fig, use_container_width=True)
-#
