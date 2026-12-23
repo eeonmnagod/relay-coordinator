@@ -355,13 +355,12 @@ def evaluate_element_audit(up_row, row, fault_type="OC", margin_sec=0.100, oc_li
     up_tms = pd.to_numeric(up_row.get(f"{fault_type} TMS"), errors="coerce")
 
     if pd.isna(curr_tms) or float(curr_tms) <= 0:
-        return None, "FAIL", "FAIL", f"Missing/invalid {fault_type} TMS."
+        return np.nan, "FAIL", "FAIL", f"Missing/invalid {fault_type} TMS."
 
     final_limit, _, _, _, _, msg = calculate_high_set_limit(
         up_row, row, fault_type=fault_type, margin=margin_sec
     )
 
-    # Practical protection rule: EF High-Set should not exceed OC High-Set limit
     if fault_type == "EF" and final_limit is not None and oc_limit_cap is not None and final_limit > oc_limit_cap:
         final_limit = oc_limit_cap
         msg = f"EF capped by OC HS limit ({oc_limit_cap:.0f} A)."
@@ -442,14 +441,12 @@ def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
             up_row = None
             up_label = ""
 
-            # 1. Explicit local Parent Relay inside same substation
             if parent_name and parent_name != "Root / Source":
                 match = grp[grp["Feeder"].astype(str).str.strip() == parent_name]
                 if not match.empty:
                     up_row = match.iloc[0]
                     up_label = f"{up_row['Feeder']} ({up_row['Voltage']})"
 
-            # 2. Implicit immediate upstream tier inside same substation
             if up_row is None:
                 upstream_candidates = grp[grp["_tier_num"] < curr_tier]
                 if not upstream_candidates.empty:
@@ -457,7 +454,6 @@ def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
                     up_row = upstream_candidates[upstream_candidates["_tier_num"] == immediate_up_tier].iloc[0]
                     up_label = f"{up_row['Feeder']} ({up_row['Voltage']})"
 
-            # 3. Cross-substation / MPPTCL Default source for top-level relay of this substation
             if up_row is None:
                 if str(row.get("Division", "")).upper() == "MPPTCL":
                     work_df.at[idx, "Upstream Ref"] = "MPPTCL Grid Source"
@@ -469,7 +465,6 @@ def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
 
             work_df.at[idx, "Upstream Ref"] = str(up_label)
 
-            # Evaluate Overcurrent (OC)
             rec_oc, oc_hs_st, oc_tms_st, oc_note = evaluate_element_audit(
                 up_row, row, fault_type="OC", margin_sec=margin_sec
             )
@@ -477,9 +472,20 @@ def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
             work_df.at[idx, "100ms OC HS Check"] = oc_hs_st
             work_df.at[idx, "OC TMS Check"] = oc_tms_st
 
-            # Evaluate Earth Fault (EF) — capped by OC limit if OC limit exists
             oc_cap_val = float(rec_oc) if pd.notna(rec_oc) else None
             rec_ef, ef_hs_st, ef_tms_st, ef_note = evaluate_element_audit(
                 up_row, row, fault_type="EF", margin_sec=margin_sec, oc_limit_cap=oc_cap_val
             )
-            work_df.at[idx, "Rec. EF HS <= (A)"] =
+            work_df.at[idx, "Rec. EF HS <= (A)"] = rec_ef
+            work_df.at[idx, "100ms EF HS Check"] = ef_hs_st
+            work_df.at[idx, "EF TMS Check"] = ef_tms_st
+
+            work_df.at[idx, "Audit Note"] = f"[OC] {oc_note} || [EF] {ef_note}"
+
+    return enforce_float_dtypes(work_df.drop(columns=["_tier_num"]))
+
+def highlight_coordination_failures(row):
+    checks = [
+        str(row.get("100ms OC HS Check", "")),
+        str(row.get("OC TMS Check", "")),
+        str(row
