@@ -1224,3 +1224,4 @@ if not db_df.empty:
         legend=dict(yanchor="top", y=0.99, xanchor="right", x=0.99, bgcolor="rgba(255,255,255,0.8)")
     )
     st.plotly_chart(fig, use_container_width=True)
+#
