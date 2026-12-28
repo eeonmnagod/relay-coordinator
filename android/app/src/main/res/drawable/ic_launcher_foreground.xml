@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized IDMT coordination curve -->
+    <path
+        android:pathData="M24,30 C30,54 44,68 70,71 L84,71"
+        android:strokeColor="#93C5FD"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- Secondary upper curve -->
+    <path
+        android:pathData="M30,22 C38,44 52,58 76,60 L84,60"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- Amber lightning bolt -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M56,28 L42,54 L53,54 L49,78 L67,48 L55,48 Z" />
+</vector>

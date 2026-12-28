@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "gsheetUrl": "https://docs.google.com/spreadsheets/d/1jzdbWPRC-zKd7qeQ9d5_eimUjqwYd5LbtCtTxmuhmOQ/edit?usp=sharing",
+  "defaultMarginSec": 0.1,
+  "maxFaultCurrentA": 50000.0,
+  "instDropTimeSec": 0.03,
+  "hsToleranceMultiplier": 1.005,
+  "efPickupRatio": 0.2,
+  "defaultPlotBaseVoltage": "33 kV",
+  "defaultCurveExponent": 0.02,
+  "curveConstants": {
+    "1.3 Sec curve": 0.0607,
+    "3.0 Sec curve": 0.14
+  },
+  "curveExponents": {},
+  "mpptclDefaultLabel": "MPPTCL Default (33kV Source | 400/1A | OC 300A, EF 80A | 1.3s | TMS 0.1000)",
+  "mpptclSourceRef": "MPPTCL 33kV Source (400/1A)",
+  "mpptclDefaultRelay": {
+    "id": -1,
+    "division": "MPPTCL",
+    "substation": "MPPTCL_132KV_SS",
+    "feeder": "33kV Source Incomer (MPPTCL)",
+    "voltage": "33 kV",
+    "ctA": 400.0,
+    "curve": "1.3 Sec curve",
+    "ptrMva": null,
+    "ptrZPct": null,
+    "ptrNgrOhms": null,
+    "maxNgrEfA": null,
+    "ocPickupA": 300.0,
+    "ocTms": 0.1,
+    "ocInstA": null,
+    "efPickupA": 80.0,
+    "efTms": 0.1,
+    "efInstA": null,
+    "hierarchy": "0. 132kV Source",
+    "parentRelay": "Root / Source",
+    "upstreamRef": "MPPTCL Grid Source",
+    "ocHsCheck100ms": "SOURCE",
+    "ocTmsCheck": "PASS",
+    "efHsCheck100ms": "SOURCE",
+    "efTmsCheck": "PASS",
+    "auditNote": "MPPTCL reference source relay (400/1A, OC 300A, EF 80A, TMS 0.1000)."
+  },
+  "roleOptions": [
+    "1. 33kV Incoming",
+    "2a. 33kV Outgoing",
+    "2b. 33kV PTR Protection",
+    "3. 11kV Main PTR",
+    "4. 11kV Feeder"
+  ],
+  "allHierarchyOptions": [
+    "0. 132kV Source",
+    "1. 33kV Incoming",
+    "2a. 33kV Outgoing",
+    "2b. 33kV PTR Protection",
+    "3. 11kV Main PTR",
+    "4. 11kV Feeder"
+  ],
+  "roleVoltageDefault": {
+    "0. 132kV Source": "132 kV",
+    "1. 33kV Incoming": "33 kV",
+    "2a. 33kV Outgoing": "33 kV",
+    "2b. 33kV PTR Protection": "33 kV",
+    "3. 11kV Main PTR": "11 kV",
+    "4. 11kV Feeder": "11 kV"
+  },
+  "explicitTierMap": {
+    "0. 132kV Source": 0,
+    "1. 33kV Incoming": 1,
+    "2a. 33kV Outgoing": 2,
+    "2b. 33kV PTR Protection": 2,
+    "3. 11kV Main PTR": 3,
+    "4. 11kV Feeder": 4
+  },
+  "hierarchyKeywords": {
+    "hvPtr": [
+      "ptr",
+      "mva",
+      "trafo",
+      "transformer",
+      "tx"
+    ],
+    "hvOutgoing": [
+      "out",
+      "outgoing",
+      "tie"
+    ],
+    "lvMain": [
+      "ptr",
+      "main",
+      "incomer",
+      "inc",
+      "mva",
+      "lv",
+      "trafo",
+      "transformer"
+    ]
+  },
+  "auditRules": {
+    "capEfByOcHs": true,
+    "sameVoltageTmsCheck": true
+  },
+  "baseColumns": [
+    "Division",
+    "Substation",
+    "Feeder",
+    "Voltage",
+    "CT (A)",
+    "Curve",
+    "PTR MVA",
+    "PTR %Z",
+    "PTR NGR (Ohms)",
+    "Max NGR EF (A)",
+    "OC Pick-up (A)",
+    "OC TMS",
+    "OC Inst (A)",
+    "EF Pick-up (A)",
+    "EF TMS",
+    "EF Inst (A)"
+  ],
+  "auditColumns": [
+    "Hierarchy",
+    "Parent Relay",
+    "Upstream Ref",
+    "100ms OC HS Check",
+    "Rec. OC HS <= (A)",
+    "OC TMS Check",
+    "100ms EF HS Check",
+    "Rec. EF HS <= (A)",
+    "EF TMS Check",
+    "Audit Note"
+  ]
+}
