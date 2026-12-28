@@ -1107,7 +1107,29 @@ with col_calc:
 st.divider()
 
 # --- MULTI-CURVE PLOTTING ---
+# --- MULTI-CURVE PLOTTING ---
 st.subheader("TCC Coordination Plot")
+
+with st.expander("ℹ️ What is a TCC Plot & What Does It Represent?", expanded=False):
+    st.markdown("""
+    A **TCC (Time–Current Characteristic) Plot** shows how fast each protective relay will trip at any given fault current. It is used to verify **selective coordination**—meaning the relay closest to a fault trips *first*, while upstream relays wait and act only as backup.
+
+    #### 1. How to Read the Axes (Log–Log Scale)
+    * **Horizontal Axis (X) — Fault Current (Amps):** Shows fault magnitude referred to the selected **Chart Base Voltage** (e.g., 33 kV or 11 kV) using the transformer turns ratio ($V_{\\text{down}} / V_{\\text{up}}$) so relays across different voltage levels can be compared fairly.
+    * **Vertical Axis (Y) — Operating Time (Seconds):** Shows the tripping delay of the relay. Using a log–log scale lets you view both slow overload trips (several seconds) and fast high-current short-circuit trips (milliseconds) on one chart.
+
+    #### 2. What Each Part of a Curve Represents
+    * **Left Vertical Edge (Pick-up):** The minimum current needed to start the relay. Below this current, the relay stays idle.
+    * **Sloping Curve (IDMT — ANSI 51 / 51N):** As fault current increases, tripping time decreases according to the IEC inverse-time formula ($1.3\\text{ Sec}$ or $3.0\\text{ Sec}$ curve). Changing **TMS** shifts the entire curve vertically up or down.
+    * **Sharp Vertical Drop (High-Set / Instantaneous — ANSI 50 / 50N):** At the High-Set current setting, the relay skips the IDMT timer and trips almost instantaneously (~30 ms) to clear severe close-in faults.
+    * **Right-Hand Cutoff (OC only):** Where PTR MVA and `%Z` are entered, the curve stops at the transformer's maximum 3-phase through-fault current.
+
+    #### 3. What Indicates Good Coordination?
+    * **No Crossing or Touching:** Downstream curves (e.g., `11kV Feeder`) must stay **below and to the left** of upstream curves (`11kV Main PTR` → `33kV PTR` → `33kV Incomer` → `MPPTCL Source`). Crossing curves mean the upstream relay can trip first and cause a wider blackout.
+    * **Vertical Separation (≥ 100 ms / 0.1 s Margin):** At any fault current, there should be at least a **100 ms** gap between consecutive curves so the downstream VCB clears the fault before the upstream relay trips.
+    * **Red Dashed Vertical Line (`Rec. High-Set Limit`):** Marks the maximum safe High-Set current where the downstream–upstream margin drops to 100 ms (or hits an upstream ceiling).
+    * **Dyn11 PTR Rule for Earth Fault (EF):** Because the 33/11 kV Power Transformer is Delta–Star (Dyn11), 11 kV earth faults do not pass to the 33 kV side—so **EF plots only show relays on the selected voltage base**.
+    """)
 if not db_df.empty:
     colA, colB, colC = st.columns([1, 2, 1])
     plot_base_str = colA.selectbox("Chart Base Voltage (For visual grading)", ["11 kV", "33 kV", "132 kV"], index=1)
