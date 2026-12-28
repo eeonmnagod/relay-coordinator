@@ -15,8 +15,11 @@ st.set_page_config(page_title="DISCOM Relay Coordination", layout="wide")
 st.title("⚡ Protection Relay Time Grading (OC & EF)")
 st.markdown("""
 **Hierarchical Constraint Mode (Dyn11 PTR Zero-Sequence Isolation):** 
-* **Phase Overcurrent (OC):** Coordinated across the full hierarchy (`MPPTCL Source → 33kV In → 33kV PTR → 11kV Main PTR → 11kV Feeders`).
-* **Earth Fault (EF):** Isolated across the **33/11kV Delta-Star (Dyn11) PTR** — **11kV EF** grades only from `11kV Feeder → 11kV Main PTR`, while **33kV EF** grades independently from `33kV Outgoing / 33kV PTR → 33kV In → MPPTCL Source`.
+* **Phase Overcurrent (OC):** Coordinated across the full hierarchy (`MPPTCL Source → 33kV In → 33kV Outgoing / 33kV PTR → 11kV Main PTR → 11kV Feeders`).
+* **Earth Fault (EF):** 
+  * **33kV Outgoing Feeders** grade against **33kV Incoming** (or **MPPTCL Default** if no 33kV In).
+  * **33kV PTR Protection** (Delta side) stores EF entries for record-keeping, but **EF coordination is ignored** vs. 33kV In / MPPTCL.
+  * **11kV Side** grades `11kV Feeder → 11kV Main PTR` only (isolated from 33kV by the Delta-Star PTR).
 * **MPPTCL Defaults:** `400/1A CT` | `OC 75% (300 A), 1.3 Sec, TMS 0.1000` | `EF 20% (80 A), 1.3 Sec, TMS 0.1000`.
 """)
 
@@ -170,6 +173,15 @@ def parse_voltage(v_str):
     except Exception:
         return 11.0
 
+def is_33kv_ptr_relay(row):
+    """Returns True if the relay represents a 33kV side PTR protection bay (Delta winding)."""
+    v = parse_voltage(row.get("Voltage", "11 kV"))
+    role = str(row.get("Hierarchy", ""))
+    fn = str(row.get("Feeder", "")).lower()
+    return ("33kV PTR" in role) or (
+        v >= 30 and any(k in fn for k in ["ptr", "mva", "trafo", "transformer", "tx"])
+    )
+
 def classify_hierarchy_level(voltage_str, feeder_name, explicit_tier=None):
     if explicit_tier and str(explicit_tier).strip():
         tier_map = {
@@ -211,9 +223,14 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
     down_v = parse_voltage(down_row["Voltage"])
     up_v = parse_voltage(up_row["Voltage"])
 
-    # Delta-Star (Dyn11) isolation: No EF coordination across different voltage levels
-    if fault_type == "EF" and down_v != up_v:
-        return None, None, None, None, down_v / up_v, "Not Required (Delta-Star PTR isolates zero-sequence EF)."
+    # Delta-Star (Dyn11) isolation:
+    # 1) Never coordinate EF across different voltage levels (33kV <-> 11kV)
+    # 2) Never coordinate 33kV PTR EF with 33kV In or MPPTCL source (33kV side of PTR is Delta)
+    if fault_type == "EF":
+        if is_33kv_ptr_relay(down_row):
+            return None, None, None, None, down_v / up_v, "Ignored (33kV PTR Delta side — no EF grading vs 33kV In / MPPTCL)."
+        if down_v != up_v:
+            return None, None, None, None, down_v / up_v, "Not Required (Delta-Star PTR isolates zero-sequence EF)."
 
     trans_ratio = down_v / up_v 
     c_down = CURVE_CONSTANTS.get(down_row["Curve"], 0.0607)
@@ -326,9 +343,21 @@ def evaluate_element_audit(up_row, row, fault_type="OC", margin_sec=0.100, oc_li
     down_v = parse_voltage(row.get("Voltage", "11 kV"))
     up_v = parse_voltage(up_row.get("Voltage", "33 kV"))
 
-    # Delta-Star (Dyn11) isolation: EF coordination is NOT required across different voltage levels
+    # Ignore EF coordination for 33kV PTR bays (vs 33kV In or MPPTCL) and across voltage levels
+    if fault_type == "EF" and is_33kv_ptr_relay(row):
+        return (
+            np.nan,
+            "N/A (33kV PTR Delta)",
+            "N/A (33kV PTR Delta)",
+            "EF entry stored; grading ignored vs 33kV In / MPPTCL (Delta side)."
+        )
     if fault_type == "EF" and down_v != up_v:
-        return np.nan, "N/A (Delta PTR)", "N/A (Delta PTR)", "Isolated by 33/11kV Delta winding (no EF grading needed)."
+        return (
+            np.nan,
+            "N/A (Delta PTR)",
+            "N/A (Delta PTR)",
+            "Isolated by 33/11kV Delta winding (no EF grading needed)."
+        )
 
     curr_tms = pd.to_numeric(row.get(f"{fault_type} TMS"), errors="coerce")
     curr_inst = pd.to_numeric(row.get(f"{fault_type} Inst (A)"), errors="coerce")
@@ -382,7 +411,7 @@ def evaluate_element_audit(up_row, row, fault_type="OC", margin_sec=0.100, oc_li
 def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
     """
     Audits Overcurrent (OC) across full hierarchy and Earth Fault (EF) strictly within
-    each voltage level (respecting 33/11kV Delta-Star zero-sequence isolation).
+    each voltage level, ignoring 33kV PTR EF coordination against 33kV In / MPPTCL.
     """
     if df is None or df.empty:
         return enforce_float_dtypes(pd.DataFrame(columns=COLUMNS))
@@ -836,6 +865,8 @@ oc_tms = st.sidebar.number_input("OC TMS", min_value=0.005, max_value=5.0, step=
 oc_inst = st.sidebar.number_input("OC Inst / High-Set (A) [Optional]", min_value=10.0, step=10.0, value=None)
 
 st.sidebar.header("5. Earth Fault (EF)")
+if relay_role == "2b. 33kV PTR Protection":
+    st.sidebar.caption("ℹ️ Stored for record; 33kV PTR EF is **not** coordinated vs. 33kV In / MPPTCL (Delta side).")
 ef_pickup = st.sidebar.number_input("EF Pick-up (A)", min_value=1.0, step=1.0, value=None)
 ef_tms = st.sidebar.number_input("EF TMS", min_value=0.005, max_value=5.0, step=0.005, format="%.4f", value=None)
 ef_inst = st.sidebar.number_input("EF Inst / High-Set (A) [Optional]", min_value=10.0, step=10.0, value=None)
@@ -917,7 +948,7 @@ if not db_df.empty:
     kpi4.metric("100ms EF HS FAIL", f"{ef_hs_fails}", delta="Reduce EF HS" if ef_hs_fails > 0 else "EF HS OK", delta_color="inverse" if ef_hs_fails > 0 else "normal")
     kpi5.metric("EF TMS FAIL", f"{ef_tms_fails}", delta="Check EF TMS" if ef_tms_fails > 0 else "EF TMS OK", delta_color="inverse" if ef_tms_fails > 0 else "normal")
 
-    st.subheader("🚨 Substation Hierarchy Coordination Status — OC & EF (Delta PTR Isolated)")
+    st.subheader("🚨 Substation Hierarchy Coordination Status — OC & EF (33kV PTR Delta EF Ignored)")
     summary_cols = [
         "Substation", "Hierarchy", "Feeder", "Upstream Ref",
         "OC Pick-up (A)", "OC TMS", "OC Inst (A)", "Rec. OC HS <= (A)", "100ms OC HS Check", "OC TMS Check",
@@ -1057,7 +1088,9 @@ with col_calc:
                 
             st.markdown("---")
             st.markdown("### Earth Fault (EF)")
-            if t_ratio != 1.0:
+            if is_33kv_ptr_relay(down_row):
+                st.info("ℹ️ **Ignored (33kV PTR Delta Side):** EF coordination is not performed between 33kV PTR and 33kV In / MPPTCL.")
+            elif t_ratio != 1.0:
                 st.info("ℹ️ **Not Required:** 33/11kV Delta-Star (Dyn11) PTR isolates zero-sequence earth faults across voltage levels.")
             else:
                 if math_ef: st.write(f"📉 **Math Limit:** {math_ef:.0f} A")
@@ -1107,29 +1140,27 @@ with col_calc:
 st.divider()
 
 # --- MULTI-CURVE PLOTTING ---
-# --- MULTI-CURVE PLOTTING ---
 st.subheader("TCC Coordination Plot")
 
 with st.expander("ℹ️ What is a TCC Plot & What Does It Represent?", expanded=False):
     st.markdown("""
-    A **TCC (Time–Current Characteristic) Plot** shows how fast each protective relay will trip at any given fault current. It is used to verify **selective coordination**—meaning the relay closest to a fault trips *first*, while upstream relays wait and act only as backup.
+    A **TCC (Time–Current Characteristic) Plot** shows how fast each protective relay will trip at any given fault current. It is used to verify **selective coordination**—ensuring the relay closest to a fault trips *first*, while upstream relays wait and act only as backup.
 
     #### 1. How to Read the Axes (Log–Log Scale)
-    * **Horizontal Axis (X) — Fault Current (Amps):** Shows fault magnitude referred to the selected **Chart Base Voltage** (e.g., 33 kV or 11 kV) using the transformer turns ratio ($V_{\\text{down}} / V_{\\text{up}}$) so relays across different voltage levels can be compared fairly.
-    * **Vertical Axis (Y) — Operating Time (Seconds):** Shows the tripping delay of the relay. Using a log–log scale lets you view both slow overload trips (several seconds) and fast high-current short-circuit trips (milliseconds) on one chart.
+    * **Horizontal Axis (X) — Fault Current (Amps):** Shows fault magnitude referred to the selected **Chart Base Voltage** (e.g., 33 kV or 11 kV) using the transformer turns ratio ($V_{\\text{down}} / V_{\\text{up}}$).
+    * **Vertical Axis (Y) — Operating Time (Seconds):** Shows the tripping delay. A log–log scale lets you compare both slow overload trips (seconds) and fast short-circuit trips (milliseconds) on one chart.
 
     #### 2. What Each Part of a Curve Represents
-    * **Left Vertical Edge (Pick-up):** The minimum current needed to start the relay. Below this current, the relay stays idle.
-    * **Sloping Curve (IDMT — ANSI 51 / 51N):** As fault current increases, tripping time decreases according to the IEC inverse-time formula ($1.3\\text{ Sec}$ or $3.0\\text{ Sec}$ curve). Changing **TMS** shifts the entire curve vertically up or down.
-    * **Sharp Vertical Drop (High-Set / Instantaneous — ANSI 50 / 50N):** At the High-Set current setting, the relay skips the IDMT timer and trips almost instantaneously (~30 ms) to clear severe close-in faults.
+    * **Left Vertical Edge (Pick-up):** Minimum current needed to start the relay.
+    * **Sloping Curve (IDMT — ANSI 51 / 51N):** Tripping time decreases as fault current increases (`1.3 Sec` or `3.0 Sec` curve). Adjusting **TMS** shifts the curve vertically.
+    * **Sharp Vertical Drop (High-Set / Inst — ANSI 50 / 50N):** Instantaneous tripping (~30 ms) for severe close-in faults.
     * **Right-Hand Cutoff (OC only):** Where PTR MVA and `%Z` are entered, the curve stops at the transformer's maximum 3-phase through-fault current.
 
-    #### 3. What Indicates Good Coordination?
-    * **No Crossing or Touching:** Downstream curves (e.g., `11kV Feeder`) must stay **below and to the left** of upstream curves (`11kV Main PTR` → `33kV PTR` → `33kV Incomer` → `MPPTCL Source`). Crossing curves mean the upstream relay can trip first and cause a wider blackout.
-    * **Vertical Separation (≥ 100 ms / 0.1 s Margin):** At any fault current, there should be at least a **100 ms** gap between consecutive curves so the downstream VCB clears the fault before the upstream relay trips.
-    * **Red Dashed Vertical Line (`Rec. High-Set Limit`):** Marks the maximum safe High-Set current where the downstream–upstream margin drops to 100 ms (or hits an upstream ceiling).
-    * **Dyn11 PTR Rule for Earth Fault (EF):** Because the 33/11 kV Power Transformer is Delta–Star (Dyn11), 11 kV earth faults do not pass to the 33 kV side—so **EF plots only show relays on the selected voltage base**.
+    #### 3. Rules Applied on Earth Fault (EF) Plots
+    * **Voltage Isolation (Dyn11 PTR):** EF plots show only relays on the selected voltage base.
+    * **33kV PTR Excluded:** Because the 33kV side of a PTR is Delta-connected, 33kV PTR bays are hidden from EF coordination plots while 33kV Outgoing feeders remain plotted against 33kV In / MPPTCL.
     """)
+
 if not db_df.empty:
     colA, colB, colC = st.columns([1, 2, 1])
     plot_base_str = colA.selectbox("Chart Base Voltage (For visual grading)", ["11 kV", "33 kV", "132 kV"], index=1)
@@ -1142,7 +1173,7 @@ if not db_df.empty:
     fig = go.Figure()
     base_plot_currents = np.logspace(np.log10(10), np.log10(25000), 1000) 
 
-    # For EF, only overlay MPPTCL 33kV source when plotting on the 33kV base (due to Delta-Star isolation)
+    # For EF, only overlay MPPTCL 33kV source when plotting on the 33kV base
     if show_mpptcl_curve and (fault_type_key == "OC" or base_v_val >= 30):
         m_row = MPPTCL_DEFAULT_RELAY
         m_v = parse_voltage(m_row["Voltage"])
@@ -1164,8 +1195,8 @@ if not db_df.empty:
     
     for _, row in db_df.iterrows():
         row_v_val = parse_voltage(row["Voltage"])
-        # For EF plotting, isolate curves to the selected voltage base (don't mix 11kV and 33kV EF)
-        if fault_type_key == "EF" and row_v_val != base_v_val:
+        # For EF plotting: isolate to selected voltage base and skip 33kV PTR Delta bays
+        if fault_type_key == "EF" and (row_v_val != base_v_val or is_33kv_ptr_relay(row)):
             continue
 
         c_const = CURVE_CONSTANTS.get(row["Curve"], 0.0607) 
@@ -1230,3 +1261,7 @@ if not db_df.empty:
         legend=dict(yanchor="top", y=0.99, xanchor="right", x=0.99, bgcolor="rgba(255,255,255,0.8)")
     )
     st.plotly_chart(fig, use_container_width=True)
+    st.caption(
+        "Tip: Hover anywhere on the chart to compare exact operating times (in seconds) across all relays at the same fault current. "
+        "Ensure downstream curves remain below upstream curves with at least a 0.100 s (100 ms) vertical gap."
+    )
