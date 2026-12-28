@@ -167,6 +167,15 @@ class RelayEngineTest {
         assertEquals("FAIL", chandIn.ocTmsCheck) // OC TMS 0.07 >= upstream 0.06 on same 33kV
         assertEquals("FAIL", chandIn.efTmsCheck) // EF TMS 0.06 >= upstream 0.05 on same 33kV
 
+        val ptr33 = audited.first { it.feeder == "33kV 5MVA PTR-1 HV" }
+        assertEquals("N/A (33kV PTR Delta)", ptr33.efHsCheck100ms)
+        assertEquals("N/A (33kV PTR Delta)", ptr33.efTmsCheck)
+        assertNull(ptr33.recEfHsLimitA)
+
+        val main11 = audited.first { it.feeder == "11kV PTR-1 Main Incomer" }
+        assertEquals("N/A (Delta PTR)", main11.efHsCheck100ms)
+        assertEquals("N/A (Delta PTR)", main11.efTmsCheck)
+
         val agri = audited.first { it.feeder == "11kV Agriculture Feeder" }
         assertTrue("Expected OC HS FAIL on Agriculture Feeder, got: ${agri.ocHsCheck100ms}", agri.ocHsCheck100ms.contains("FAIL"))
 

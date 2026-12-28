@@ -498,6 +498,13 @@ fun RelayEditorDialog(
 
                 // Section 5: Earth Fault (EF)
                 FormSectionCard(title = "5. Earth Fault (EF)") {
+                    if (relayRole == "2b. 33kV PTR Protection") {
+                        Text(
+                            "Stored for record; 33kV PTR EF is not coordinated vs. 33kV In / MPPTCL (Delta side).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = RelayColors.Primary
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = efPickupStr,

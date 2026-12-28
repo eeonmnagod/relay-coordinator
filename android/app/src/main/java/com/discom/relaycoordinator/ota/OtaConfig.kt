@@ -78,6 +78,8 @@ data class OtaRelayConfig(
     val hvOutgoingKeywords: List<String> = listOf("out", "outgoing", "tie"),
     val lvMainKeywords: List<String> = listOf("ptr", "main", "incomer", "inc", "mva", "lv", "trafo", "transformer"),
     val capEfByOcHs: Boolean = true,
+    val ignore33kvPtrEf: Boolean = true,
+    val isolateEfByVoltage: Boolean = true,
     val rawJson: String = "{}"
 ) {
     companion object {
@@ -212,6 +214,8 @@ data class OtaRelayConfig(
                 hvOutgoingKeywords = kwObj?.optJSONArray("hvOutgoing").toStringList(defaults.hvOutgoingKeywords),
                 lvMainKeywords = kwObj?.optJSONArray("lvMain").toStringList(defaults.lvMainKeywords),
                 capEfByOcHs = auditRules?.optBoolean("capEfByOcHs", true) ?: true,
+                ignore33kvPtrEf = auditRules?.optBoolean("ignore33kvPtrEf", true) ?: true,
+                isolateEfByVoltage = auditRules?.optBoolean("isolateEfByVoltage", true) ?: true,
                 rawJson = json
             )
         }

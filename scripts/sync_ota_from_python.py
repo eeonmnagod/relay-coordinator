@@ -90,6 +90,9 @@ def extract_from_relay_app(path: str) -> dict:
                     elif arg.arg == "margin":
                         extracted["hs_margin_sec"] = float(safe_eval_ast(default))
 
+    extracted["has_33kv_ptr_ef_ignore"] = "is_33kv_ptr_relay" in source
+    extracted["has_dyn11_isolation"] = "down_v != up_v" in source
+
     return extracted
 
 
@@ -115,8 +118,8 @@ def build_relay_config(ext: dict) -> dict:
         "curve": mpptcl_raw.get("Curve", "1.3 Sec curve"),
         "ptrMva": mpptcl_raw.get("PTR MVA"),
         "ptrZPct": mpptcl_raw.get("PTR %Z"),
-        "ptrNgrOhms": mpptcl_raw.get("PTR NGR (Ohms)"),
-        "maxNgrEfA": mpptcl_raw.get("Max NGR EF (A)"),
+        "ptrNgrOhms": None,
+        "maxNgrEfA": None,
         "ocPickupA": mpptcl_raw.get("OC Pick-up (A)", 300.0),
         "ocTms": mpptcl_raw.get("OC TMS", 0.1000),
         "ocInstA": mpptcl_raw.get("OC Inst (A)"),
@@ -204,6 +207,8 @@ def build_relay_config(ext: dict) -> dict:
         "auditRules": {
             "capEfByOcHs": True,
             "sameVoltageTmsCheck": True,
+            "ignore33kvPtrEf": bool(ext.get("has_33kv_ptr_ef_ignore", True)),
+            "isolateEfByVoltage": bool(ext.get("has_dyn11_isolation", True)),
         },
         "baseColumns": ext.get("BASE_COLUMNS", []),
         "auditColumns": ext.get("AUDIT_COLUMNS", []),

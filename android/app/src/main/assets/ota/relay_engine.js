@@ -1,13 +1,11 @@
 /**
  * DISCOM Relay Coordinator - Over-The-Air (OTA) JavaScript Calculation & Audit Engine
  *
- * Zero external dependencies. Runs identically in:
- *   1. Android offline sandboxed WebView (inside APK, updated OTA from GitHub)
- *   2. Node.js CI parity verification against relay_app.py
- *
- * Uses dynamic parameters from `relay_config.json` so future changes to curves,
- * MPPTCL defaults, thresholds, hierarchy rules, or formulas take effect OTA
- * without requiring an APK/Play Store update.
+ * Synced with latest relay_app.py:
+ * - Dyn11 Delta-Star PTR zero-sequence EF isolation (EF only within same voltage level)
+ * - 33kV PTR Delta side EF grading ignored vs 33kV Incoming / MPPTCL
+ * - PTR MVA + %Z 3-phase through-fault SC ceiling for OC
+ * - EF TCC plots isolated to selected base voltage and exclude 33kV PTR Delta bays
  */
 (function (globalScope) {
   "use strict";
@@ -16,11 +14,6 @@
     if (v === null || v === undefined || v === "") return NaN;
     var n = Number(v);
     return Number.isFinite(n) ? n : NaN;
-  }
-
-  function isValidPos(v) {
-    var n = toNum(v);
-    return Number.isFinite(n) && n > 0;
   }
 
   function roundTo(value, decimals) {
@@ -34,6 +27,18 @@
     var cleaned = String(vStr).toLowerCase().replace(/kv/g, "").trim();
     var parsed = parseFloat(cleaned);
     return Number.isFinite(parsed) ? parsed : 11.0;
+  }
+
+  function is33kvPtrRelay(row, config) {
+    var v = parseVoltage(row && row.voltage);
+    var role = String((row && row.hierarchy) || "");
+    var fn = String((row && row.feeder) || "").toLowerCase();
+    var kw = (config && config.hierarchyKeywords) || {};
+    var kw33Ptr = kw.hvPtr || ["ptr", "mva", "trafo", "transformer", "tx"];
+    return (
+      role.indexOf("33kV PTR") !== -1 ||
+      (v >= 30 && kw33Ptr.some(function (k) { return fn.indexOf(k) !== -1; }))
+    );
   }
 
   function getCurveParams(curveName, config) {
@@ -101,23 +106,26 @@
     return { tierNum: 4, label: "4. 11kV Feeder" };
   }
 
+  function calculatePtrSc(vLlKv, ptrMva, ptrZPct) {
+    var mva = toNum(ptrMva);
+    var zPct = toNum(ptrZPct);
+    if (Number.isFinite(mva) && mva > 0 && Number.isFinite(zPct) && zPct > 0) {
+      var sqrt3 = Math.sqrt(3.0);
+      var iFl = (mva * 1e6) / (sqrt3 * vLlKv * 1000.0);
+      var iSc = iFl / (zPct / 100.0);
+      return { iFlAmps: roundTo(iFl, 2), max3phScA: roundTo(iSc, 2) };
+    }
+    return { iFlAmps: null, max3phScA: null };
+  }
+
   function calculatePtrNgrAndSc(vLlKv, ptrMva, ptrZPct, ngrOhms, ctPrimary, config) {
     var sqrt3 = Math.sqrt(3.0);
     var vLnVolts = (vLlKv * 1000.0) / sqrt3;
     var efRatio = Number((config && config.efPickupRatio) || 0.20);
+    var sc = calculatePtrSc(vLlKv, ptrMva, ptrZPct);
 
-    var mva = toNum(ptrMva);
-    var zPct = toNum(ptrZPct);
     var ngr = toNum(ngrOhms);
     var ct = toNum(ctPrimary);
-
-    var iFlAmps = null;
-    var iScMax3ph = null;
-    if (Number.isFinite(mva) && mva > 0 && Number.isFinite(zPct) && zPct > 0) {
-      iFlAmps = (mva * 1e6) / (sqrt3 * vLlKv * 1000.0);
-      iScMax3ph = iFlAmps / (zPct / 100.0);
-    }
-
     var iEfMax = null;
     var recEfPickup = Number.isFinite(ct) ? ct * efRatio : null;
     var plugPct = efRatio * 100.0;
@@ -132,8 +140,8 @@
 
     return {
       vLnVolts: roundTo(vLnVolts, 2),
-      iFlAmps: iFlAmps !== null ? roundTo(iFlAmps, 2) : null,
-      max3phScA: iScMax3ph !== null ? roundTo(iScMax3ph, 2) : null,
+      iFlAmps: sc.iFlAmps,
+      max3phScA: sc.max3phScA,
       maxEfCurrentA: iEfMax !== null ? roundTo(iEfMax, 2) : null,
       recEfPickupA: recEfPickup !== null ? roundTo(recEfPickup, 2) : null,
       plugSettingPct: roundTo(plugPct, 2)
@@ -148,6 +156,33 @@
     var downV = parseVoltage(downRow.voltage);
     var upV = parseVoltage(upRow.voltage);
     var transRatio = downV / upV;
+
+    var auditRules = (config && config.auditRules) || {};
+    var ignore33kvPtrEf = auditRules.ignore33kvPtrEf !== false;
+    var isolateEfByVoltage = auditRules.isolateEfByVoltage !== false;
+
+    if (ft === "EF") {
+      if (ignore33kvPtrEf && is33kvPtrRelay(downRow, config)) {
+        return {
+          finalLimitA: null,
+          mathLimitA: null,
+          ceilingLimitA: null,
+          physicalCeilingA: null,
+          transRatio: transRatio,
+          message: "Ignored (33kV PTR Delta side — no EF grading vs 33kV In / MPPTCL)."
+        };
+      }
+      if (isolateEfByVoltage && downV !== upV) {
+        return {
+          finalLimitA: null,
+          mathLimitA: null,
+          ceilingLimitA: null,
+          physicalCeilingA: null,
+          transRatio: transRatio,
+          message: "Not Required (Delta-Star PTR isolates zero-sequence EF)."
+        };
+      }
+    }
 
     var downCurve = getCurveParams(downRow.curve, config);
     var upCurve = getCurveParams(upRow.curve, config);
@@ -168,19 +203,13 @@
       };
     }
 
-    var upStats = calculatePtrNgrAndSc(upV, upRow.ptrMva, upRow.ptrZPct, upRow.ptrNgrOhms, upRow.ctA, config);
-    var downStats = calculatePtrNgrAndSc(downV, downRow.ptrMva, downRow.ptrZPct, downRow.ptrNgrOhms, downRow.ctA, config);
-
     var physicalCeiling = null;
-    if (ft === "EF") {
-      var ngrCeils = [];
-      if (downStats.maxEfCurrentA) ngrCeils.push(downStats.maxEfCurrentA);
-      if (upStats.maxEfCurrentA) ngrCeils.push(upStats.maxEfCurrentA / transRatio);
-      if (ngrCeils.length > 0) physicalCeiling = Math.min.apply(null, ngrCeils);
-    } else {
+    if (ft === "OC") {
+      var upSc = calculatePtrSc(upV, upRow.ptrMva, upRow.ptrZPct).max3phScA;
+      var downSc = calculatePtrSc(downV, downRow.ptrMva, downRow.ptrZPct).max3phScA;
       var scCeils = [];
-      if (downStats.max3phScA) scCeils.push(downStats.max3phScA);
-      if (upStats.max3phScA) scCeils.push(upStats.max3phScA / transRatio);
+      if (downSc) scCeils.push(downSc);
+      if (upSc) scCeils.push(upSc / transRatio);
       if (scCeils.length > 0) physicalCeiling = Math.min.apply(null, scCeils);
     }
 
@@ -238,7 +267,7 @@
     }
     if (physicalCeiling !== null && (finalLimit === null || physicalCeiling < finalLimit)) {
       finalLimit = physicalCeiling;
-      msg = ft + " capped by PTR " + (ft === "EF" ? "NGR EF" : "%Z SC") + " limit (" + Math.round(physicalCeiling) + " A).";
+      msg = "OC capped by PTR %Z SC limit (" + Math.round(physicalCeiling) + " A).";
     }
 
     return {
@@ -253,10 +282,33 @@
 
   function evaluateElementAudit(upRow, row, faultType, marginSec, ocLimitCap, config) {
     var ft = faultType || "OC";
+    var downV = parseVoltage(row.voltage);
+    var upV = parseVoltage(upRow.voltage);
+    var auditRules = (config && config.auditRules) || {};
+    var ignore33kvPtrEf = auditRules.ignore33kvPtrEf !== false;
+    var isolateEfByVoltage = auditRules.isolateEfByVoltage !== false;
+
+    if (ft === "EF" && ignore33kvPtrEf && is33kvPtrRelay(row, config)) {
+      return {
+        recHsLimitA: null,
+        hsStatus: "N/A (33kV PTR Delta)",
+        tmsStatus: "N/A (33kV PTR Delta)",
+        note: "EF entry stored; grading ignored vs 33kV In / MPPTCL (Delta side)."
+      };
+    }
+    if (ft === "EF" && isolateEfByVoltage && downV !== upV) {
+      return {
+        recHsLimitA: null,
+        hsStatus: "N/A (Delta PTR)",
+        tmsStatus: "N/A (Delta PTR)",
+        note: "Isolated by 33/11kV Delta winding (no EF grading needed)."
+      };
+    }
+
     var margin = Number.isFinite(marginSec) ? marginSec : Number((config && config.defaultMarginSec) || 0.100);
     var marginMsInt = Math.round(margin * 1000);
     var hsTol = Number((config && config.hsToleranceMultiplier) || 1.005);
-    var capEfByOc = !(config && config.auditRules && config.auditRules.capEfByOcHs === false);
+    var capEfByOc = auditRules.capEfByOcHs !== false;
 
     var currTms = toNum(ft === "OC" ? row.ocTms : row.efTms);
     var currInst = toNum(ft === "OC" ? row.ocInstA : row.efInstA);
@@ -374,18 +426,9 @@
 
     var initialized = records.map(function (raw) {
       var cls = classifyHierarchyLevel(raw.voltage, raw.feeder, raw.hierarchy, config);
-      var ptrStats = calculatePtrNgrAndSc(
-        parseVoltage(raw.voltage),
-        raw.ptrMva,
-        raw.ptrZPct,
-        raw.ptrNgrOhms,
-        raw.ctA,
-        config
-      );
       return {
         tierNum: cls.tierNum,
         record: Object.assign({}, raw, {
-          maxNgrEfA: ptrStats.maxEfCurrentA !== null ? ptrStats.maxEfCurrentA : raw.maxNgrEfA,
           hierarchy: cls.label,
           parentRelay: String(raw.parentRelay || "").trim(),
           upstreamRef: "Root / Source",
@@ -495,6 +538,10 @@
 
     function buildCurve(row, isMpptcl) {
       var rowV = parseVoltage(row.voltage);
+      if (!isMpptcl && ft === "EF" && (rowV !== baseV || is33kvPtrRelay(row, config))) {
+        return null;
+      }
+
       var cp = getCurveParams(row.curve, config);
       var pu = toNum(ft === "OC" ? row.ocPickupA : row.efPickupA);
       var tms = toNum(ft === "OC" ? row.ocTms : row.efTms);
@@ -504,12 +551,10 @@
         return null;
       }
 
-      var stats = isMpptcl ? { maxEfCurrentA: null, max3phScA: null } : calculatePtrNgrAndSc(rowV, row.ptrMva, row.ptrZPct, row.ptrNgrOhms, row.ctA, config);
       var maxPhysBase = null;
-      if (ft === "EF" && stats.maxEfCurrentA) {
-        maxPhysBase = stats.maxEfCurrentA * (rowV / baseV);
-      } else if (ft === "OC" && stats.max3phScA) {
-        maxPhysBase = stats.max3phScA * (rowV / baseV);
+      if (!isMpptcl && ft === "OC") {
+        var scMax = calculatePtrSc(rowV, row.ptrMva, row.ptrZPct).max3phScA;
+        if (scMax) maxPhysBase = scMax * (rowV / baseV);
       }
       var instBase = Number.isFinite(inst) && inst > 0 ? inst * (rowV / baseV) : null;
 
@@ -545,7 +590,7 @@
     }
 
     var curves = [];
-    if (showMpptcl) {
+    if (showMpptcl && (ft === "OC" || baseV >= 30)) {
       var mRow = (config && config.mpptclDefaultRelay) || {
         id: -1,
         voltage: "33 kV",
@@ -567,9 +612,11 @@
   }
 
   var api = {
-    engineVersion: "1.3.0",
+    engineVersion: "1.3.1",
     calcTime: calcTime,
+    is33kvPtrRelay: is33kvPtrRelay,
     classifyHierarchyLevel: classifyHierarchyLevel,
+    calculatePtrSc: calculatePtrSc,
     calculatePtrNgrAndSc: calculatePtrNgrAndSc,
     calculateHighSetLimit: calculateHighSetLimit,
     evaluateElementAudit: evaluateElementAudit,

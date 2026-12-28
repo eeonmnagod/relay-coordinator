@@ -47,7 +47,9 @@ data class RelayRecord(
         get() = ocHsCheck100ms.equals("SOURCE", ignoreCase = true)
 
     val isFullPass: Boolean
-        get() = allChecks.all { it.contains("PASS", ignoreCase = true) }
+        get() = allChecks.all {
+            it.contains("PASS", ignoreCase = true) || it.startsWith("N/A", ignoreCase = true)
+        } && (ocHsCheck100ms.contains("PASS", ignoreCase = true) || ocTmsCheck.contains("PASS", ignoreCase = true))
 
     val displayLabel: String
         get() = "$substation - $feeder ($voltage)"

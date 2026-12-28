@@ -231,7 +231,7 @@ fun MarginAnalyticsScreen(
                     } else {
                         String.format(
                             Locale.US,
-                            "Transformer Reflection: Downstream faults multiplied by %.3f",
+                            "Transformer Reflection (OC only): Downstream faults multiplied by %.3f",
                             res.transRatio
                         )
                     }
@@ -256,15 +256,32 @@ fun MarginAnalyticsScreen(
 
                     HorizontalDivider(color = RelayColors.SurfaceVariant)
 
-                    LimitBreakdownBlock(
-                        title = "Earth Fault (EF)",
-                        result = res.efResult,
-                        physicalLabel = "PTR NGR Max EF Ceiling",
-                        effectiveLimitA = res.practicalEfLimitA,
-                        overrideCaption = if (res.efConstrainedByOc) {
-                            "Constrained further by practical OC High-Set limit."
-                        } else null
-                    )
+                    if (res.efResult.message.startsWith("Ignored", ignoreCase = true) ||
+                        res.efResult.message.startsWith("Not Required", ignoreCase = true)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Earth Fault (EF)", style = MaterialTheme.typography.titleSmall, color = RelayColors.OnSurface)
+                            Text(
+                                text = res.efResult.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = RelayColors.SourceText,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(RelayColors.SourceBg, RoundedCornerShape(8.dp))
+                                    .padding(10.dp)
+                            )
+                        }
+                    } else {
+                        LimitBreakdownBlock(
+                            title = "Earth Fault (EF)",
+                            result = res.efResult,
+                            physicalLabel = "EF Physical Ceiling",
+                            effectiveLimitA = res.practicalEfLimitA,
+                            overrideCaption = if (res.efConstrainedByOc) {
+                                "Constrained further by practical OC High-Set limit."
+                            } else null
+                        )
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

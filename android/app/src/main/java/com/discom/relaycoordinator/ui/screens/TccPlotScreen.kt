@@ -133,7 +133,7 @@ fun TccPlotScreen(
     val fallbackCurves = remember(relaysToPlot, baseV, faultType, showMpptclCurve, uiState.otaStatus.bundleVersion) {
         val cfg = OtaConfigHolder.current
         val list = mutableListOf<PlottedCurve>()
-        if (showMpptclCurve) {
+        if (showMpptclCurve && (faultType == FaultType.OC || baseV >= 30.0)) {
             val m = cfg.mpptclDefaultRelay
             val mV = RelayParsers.parseVoltage(m.voltage)
             val mPu = if (faultType == FaultType.OC) m.ocPickupA else m.efPickupA
@@ -159,21 +159,23 @@ fun TccPlotScreen(
 
         relaysToPlot.forEachIndexed { idx, row ->
             val rowV = RelayParsers.parseVoltage(row.voltage)
+            if (faultType == FaultType.EF && (rowV != baseV || RelayEngine.is33kvPtrRelay(row))) {
+                return@forEachIndexed
+            }
+
             val (cConst, cAlpha) = RelayEngine.curveParamsFor(row.curve)
             val pu = if (faultType == FaultType.OC) row.ocPickupA else row.efPickupA
             val tms = if (faultType == FaultType.OC) row.ocTms else row.efTms
             val inst = if (faultType == FaultType.OC) row.ocInstA else row.efInstA
             if (pu == null || tms == null || pu <= 0.0 || tms <= 0.0) return@forEachIndexed
 
-            val stats = RelayEngine.calculatePtrNgrAndSc(
-                rowV, row.ptrMva, row.ptrZPct, row.ptrNgrOhms, row.ctA
-            )
-            val maxPhysBase = when {
-                faultType == FaultType.EF && stats.maxEfCurrentA != null ->
-                    stats.maxEfCurrentA * (rowV / baseV)
-                faultType == FaultType.OC && stats.max3phScA != null ->
-                    stats.max3phScA * (rowV / baseV)
-                else -> null
+            val maxPhysBase = if (faultType == FaultType.OC) {
+                val stats = RelayEngine.calculatePtrNgrAndSc(
+                    rowV, row.ptrMva, row.ptrZPct, row.ptrNgrOhms, row.ctA
+                )
+                stats.max3phScA?.times(rowV / baseV)
+            } else {
+                null
             }
             val instBase = if (inst != null && inst > 0.0) inst * (rowV / baseV) else null
 

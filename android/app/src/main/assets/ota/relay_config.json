@@ -99,7 +99,9 @@
   },
   "auditRules": {
     "capEfByOcHs": true,
-    "sameVoltageTmsCheck": true
+    "sameVoltageTmsCheck": true,
+    "ignore33kvPtrEf": true,
+    "isolateEfByVoltage": true
   },
   "baseColumns": [
     "Division",
@@ -110,8 +112,6 @@
     "Curve",
     "PTR MVA",
     "PTR %Z",
-    "PTR NGR (Ohms)",
-    "Max NGR EF (A)",
     "OC Pick-up (A)",
     "OC TMS",
     "OC Inst (A)",

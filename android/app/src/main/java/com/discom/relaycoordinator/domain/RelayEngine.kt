@@ -146,6 +146,14 @@ object RelayEngine {
         )
     }
 
+    fun is33kvPtrRelay(row: RelayRecord): Boolean {
+        val cfg = OtaConfigHolder.current
+        val v = RelayParsers.parseVoltage(row.voltage)
+        val fn = row.feeder.lowercase(Locale.ROOT)
+        return row.hierarchy.contains("33kV PTR") ||
+            (v >= 30.0 && cfg.hvPtrKeywords.any { fn.contains(it) })
+    }
+
     fun calculateHighSetLimit(
         upRow: RelayRecord,
         downRow: RelayRecord,
@@ -153,10 +161,34 @@ object RelayEngine {
         marginSec: Double = OtaConfigHolder.current.defaultMarginSec,
         maxFc: Double = OtaConfigHolder.current.maxFaultCurrentA
     ): HighSetResult {
+        val cfg = OtaConfigHolder.current
         val ft = faultType.key
         val downV = RelayParsers.parseVoltage(downRow.voltage)
         val upV = RelayParsers.parseVoltage(upRow.voltage)
         val transRatio = downV / upV
+
+        if (faultType == FaultType.EF) {
+            if (cfg.ignore33kvPtrEf && is33kvPtrRelay(downRow)) {
+                return HighSetResult(
+                    finalLimitA = null,
+                    mathLimitA = null,
+                    ceilingLimitA = null,
+                    physicalCeilingA = null,
+                    transRatio = transRatio,
+                    message = "Ignored (33kV PTR Delta side — no EF grading vs 33kV In / MPPTCL)."
+                )
+            }
+            if (cfg.isolateEfByVoltage && downV != upV) {
+                return HighSetResult(
+                    finalLimitA = null,
+                    mathLimitA = null,
+                    ceilingLimitA = null,
+                    physicalCeilingA = null,
+                    transRatio = transRatio,
+                    message = "Not Required (Delta-Star PTR isolates zero-sequence EF)."
+                )
+            }
+        }
 
         val (cDown, aDown) = curveParamsFor(downRow.curve)
         val (cUp, aUp) = curveParamsFor(upRow.curve)
@@ -179,26 +211,15 @@ object RelayEngine {
             )
         }
 
-        val upStats = calculatePtrNgrAndSc(
-            upV, upRow.ptrMva, upRow.ptrZPct, upRow.ptrNgrOhms, upRow.ctA
-        )
-        val downStats = calculatePtrNgrAndSc(
-            downV, downRow.ptrMva, downRow.ptrZPct, downRow.ptrNgrOhms, downRow.ctA
-        )
-
-        val physicalCeiling: Double? = when (faultType) {
-            FaultType.EF -> {
-                val ceilings = mutableListOf<Double>()
-                downStats.maxEfCurrentA?.let { ceilings.add(it) }
-                upStats.maxEfCurrentA?.let { ceilings.add(it / transRatio) }
-                ceilings.minOrNull()
-            }
-            FaultType.OC -> {
-                val ceilings = mutableListOf<Double>()
-                downStats.max3phScA?.let { ceilings.add(it) }
-                upStats.max3phScA?.let { ceilings.add(it / transRatio) }
-                ceilings.minOrNull()
-            }
+        val physicalCeiling: Double? = if (faultType == FaultType.OC) {
+            val upStats = calculatePtrNgrAndSc(upV, upRow.ptrMva, upRow.ptrZPct, upRow.ptrNgrOhms, upRow.ctA)
+            val downStats = calculatePtrNgrAndSc(downV, downRow.ptrMva, downRow.ptrZPct, downRow.ptrNgrOhms, downRow.ctA)
+            val ceilings = mutableListOf<Double>()
+            downStats.max3phScA?.let { ceilings.add(it) }
+            upStats.max3phScA?.let { ceilings.add(it / transRatio) }
+            ceilings.minOrNull()
+        } else {
+            null
         }
 
         val searchUpper = physicalCeiling?.let { min(maxFc, it) } ?: maxFc
@@ -325,6 +346,26 @@ object RelayEngine {
         ocLimitCap: Double? = null
     ): ElementAuditResult {
         val cfg = OtaConfigHolder.current
+        val downV = RelayParsers.parseVoltage(row.voltage)
+        val upV = RelayParsers.parseVoltage(upRow.voltage)
+
+        if (faultType == FaultType.EF && cfg.ignore33kvPtrEf && is33kvPtrRelay(row)) {
+            return ElementAuditResult(
+                recHsLimitA = null,
+                hsStatus = "N/A (33kV PTR Delta)",
+                tmsStatus = "N/A (33kV PTR Delta)",
+                note = "EF entry stored; grading ignored vs 33kV In / MPPTCL (Delta side)."
+            )
+        }
+        if (faultType == FaultType.EF && cfg.isolateEfByVoltage && downV != upV) {
+            return ElementAuditResult(
+                recHsLimitA = null,
+                hsStatus = "N/A (Delta PTR)",
+                tmsStatus = "N/A (Delta PTR)",
+                note = "Isolated by 33/11kV Delta winding (no EF grading needed)."
+            )
+        }
+
         val ft = faultType.key
         val currTms = if (faultType == FaultType.OC) row.ocTms else row.efTms
         val currInst = if (faultType == FaultType.OC) row.ocInstA else row.efInstA

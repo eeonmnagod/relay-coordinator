@@ -586,12 +586,13 @@ private fun RelayAuditCard(
                         StatusPill(
                             text = "OC HS: ${relay.ocHsCheck100ms}",
                             isPass = relay.ocHsCheck100ms.contains("PASS", ignoreCase = true),
-                            isNeutral = relay.ocHsCheck100ms == "N/A",
+                            isNeutral = relay.ocHsCheck100ms.startsWith("N/A", ignoreCase = true),
                             modifier = Modifier.weight(1f, fill = false)
                         )
                         StatusPill(
                             text = "OC TMS: ${relay.ocTmsCheck}",
-                            isPass = relay.ocTmsCheck.contains("PASS", ignoreCase = true)
+                            isPass = relay.ocTmsCheck.contains("PASS", ignoreCase = true),
+                            isNeutral = relay.ocTmsCheck.startsWith("N/A", ignoreCase = true)
                         )
                     }
                     Row(
@@ -602,12 +603,13 @@ private fun RelayAuditCard(
                         StatusPill(
                             text = "EF HS: ${relay.efHsCheck100ms}",
                             isPass = relay.efHsCheck100ms.contains("PASS", ignoreCase = true),
-                            isNeutral = relay.efHsCheck100ms == "N/A",
+                            isNeutral = relay.efHsCheck100ms.startsWith("N/A", ignoreCase = true),
                             modifier = Modifier.weight(1f, fill = false)
                         )
                         StatusPill(
                             text = "EF TMS: ${relay.efTmsCheck}",
-                            isPass = relay.efTmsCheck.contains("PASS", ignoreCase = true)
+                            isPass = relay.efTmsCheck.contains("PASS", ignoreCase = true),
+                            isNeutral = relay.efTmsCheck.startsWith("N/A", ignoreCase = true)
                         )
                     }
                 }
