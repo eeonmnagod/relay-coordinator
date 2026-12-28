@@ -14,8 +14,10 @@ st.set_page_config(page_title="DISCOM Relay Coordination", layout="wide")
 
 st.title("⚡ Protection Relay Time Grading (OC & EF)")
 st.markdown("""
-**Hierarchical Constraint Mode (MPPTCL Source → 33kV In → 33kV Outgoing / 33kV PTR → 11kV Main PTR → 11kV Feeders):** 
-Enforces the "Hard Ceiling Rule" for **both Phase Overcurrent (OC) and Earth Fault (EF)** with **MPPTCL 132/33 kV Parent Substation** defaults (`400/1A CT`, `OC 75% = 300A`, `EF 20% = 80A`, `1.3 Sec`, `TMS 0.1000`), PTR `%Z` 3-phase fault ceilings, and PTR Neutral Earth Resistance ($R_{\\text{NGR}}$) ceilings.
+**Hierarchical Constraint Mode (Dyn11 PTR Zero-Sequence Isolation):** 
+* **Phase Overcurrent (OC):** Coordinated across the full hierarchy (`MPPTCL Source → 33kV In → 33kV PTR → 11kV Main PTR → 11kV Feeders`).
+* **Earth Fault (EF):** Isolated across the **33/11kV Delta-Star (Dyn11) PTR** — **11kV EF** grades only from `11kV Feeder → 11kV Main PTR`, while **33kV EF** grades independently from `33kV Outgoing / 33kV PTR → 33kV In → MPPTCL Source`.
+* **MPPTCL Defaults:** `400/1A CT` | `OC 75% (300 A), 1.3 Sec, TMS 0.1000` | `EF 20% (80 A), 1.3 Sec, TMS 0.1000`.
 """)
 
 # --- MPPTCL DEFAULT SOURCE RELAY CONSTANTS ---
@@ -29,8 +31,6 @@ MPPTCL_DEFAULT_RELAY = {
     "Curve": "1.3 Sec curve",
     "PTR MVA": np.nan,
     "PTR %Z": np.nan,
-    "PTR NGR (Ohms)": np.nan,
-    "Max NGR EF (A)": np.nan,
     "OC Pick-up (A)": 300.0,   # 75% of 400A
     "OC TMS": 0.1000,
     "OC Inst (A)": np.nan,
@@ -48,7 +48,7 @@ SERVICE_ACCOUNT_FILE = "service_account.json"
 
 BASE_COLUMNS = [
     "Division", "Substation", "Feeder", "Voltage", "CT (A)", "Curve",
-    "PTR MVA", "PTR %Z", "PTR NGR (Ohms)", "Max NGR EF (A)",
+    "PTR MVA", "PTR %Z",
     "OC Pick-up (A)", "OC TMS", "OC Inst (A)", 
     "EF Pick-up (A)", "EF TMS", "EF Inst (A)"
 ]
@@ -63,7 +63,7 @@ AUDIT_COLUMNS = [
 COLUMNS = BASE_COLUMNS + AUDIT_COLUMNS
 
 FLOAT_COLUMNS = [
-    "CT (A)", "PTR MVA", "PTR %Z", "PTR NGR (Ohms)", "Max NGR EF (A)",
+    "CT (A)", "PTR MVA", "PTR %Z",
     "OC Pick-up (A)", "OC TMS", "OC Inst (A)", 
     "EF Pick-up (A)", "EF TMS", "EF Inst (A)",
     "Rec. OC HS <= (A)", "Rec. EF HS <= (A)"
@@ -199,38 +199,23 @@ def classify_hierarchy_level(voltage_str, feeder_name, explicit_tier=None):
             return 3, "3. 11kV Main PTR"
         return 4, "4. 11kV Feeder"
 
-def calculate_ptr_ngr_and_sc(v_ll_kv, ptr_mva, ptr_z_pct, ngr_ohms, ct_primary):
-    v_ln_volts = (v_ll_kv * 1000.0) / math.sqrt(3)
-    i_fl_amps = None
-    i_sc_max_3ph = None
+def calculate_ptr_sc(v_ll_kv, ptr_mva, ptr_z_pct):
+    """Calculates PTR Full Load Current and Max 3-Phase Short-Circuit Current from MVA and %Z."""
     if ptr_mva and pd.notna(ptr_mva) and float(ptr_mva) > 0 and ptr_z_pct and pd.notna(ptr_z_pct) and float(ptr_z_pct) > 0:
-        i_fl_amps = (float(ptr_mva) * 1e6) / (math.sqrt(3) * v_ll_kv * 1000.0)
-        i_sc_max_3ph = i_fl_amps / (float(ptr_z_pct) / 100.0)
-
-    i_ef_max = None
-    rec_ef_pickup = (float(ct_primary) * 0.20) if (ct_primary and pd.notna(ct_primary)) else None
-    plug_pct = 20.0
-
-    if ngr_ohms and pd.notna(ngr_ohms) and float(ngr_ohms) > 0:
-        i_ef_max = v_ln_volts / float(ngr_ohms)
-        rec_ef_pickup = i_ef_max * 0.20
-        if ct_primary and pd.notna(ct_primary) and float(ct_primary) > 0:
-            plug_pct = (rec_ef_pickup / float(ct_primary)) * 100.0
-
-    return {
-        "v_ln_volts": round(v_ln_volts, 2),
-        "i_fl_amps": round(i_fl_amps, 2) if i_fl_amps else None,
-        "max_3ph_sc_A": round(i_sc_max_3ph, 2) if i_sc_max_3ph else None,
-        "max_ef_current_A": round(i_ef_max, 2) if i_ef_max else None,
-        "rec_ef_pickup_A": round(rec_ef_pickup, 2) if rec_ef_pickup else None,
-        "plug_setting_pct": round(plug_pct, 2)
-    }
+        i_fl = (float(ptr_mva) * 1e6) / (math.sqrt(3) * v_ll_kv * 1000.0)
+        i_sc = i_fl / (float(ptr_z_pct) / 100.0)
+        return round(i_fl, 2), round(i_sc, 2)
+    return None, None
 
 def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, max_fc=50000):
     down_v = parse_voltage(down_row["Voltage"])
     up_v = parse_voltage(up_row["Voltage"])
+
+    # Delta-Star (Dyn11) isolation: No EF coordination across different voltage levels
+    if fault_type == "EF" and down_v != up_v:
+        return None, None, None, None, down_v / up_v, "Not Required (Delta-Star PTR isolates zero-sequence EF)."
+
     trans_ratio = down_v / up_v 
-    
     c_down = CURVE_CONSTANTS.get(down_row["Curve"], 0.0607)
     c_up = CURVE_CONSTANTS.get(up_row["Curve"], 0.0607)
     
@@ -242,28 +227,16 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
     if pd.isna(down_pu) or pd.isna(up_pu) or pd.isna(down_tms) or pd.isna(up_tms):
         return None, None, None, None, trans_ratio, f"{fault_type} Pick-up or TMS missing."
 
-    up_ptr_stats = calculate_ptr_ngr_and_sc(
-        up_v, up_row.get("PTR MVA"), up_row.get("PTR %Z"), up_row.get("PTR NGR (Ohms)"), up_row.get("CT (A)")
-    )
-    down_ptr_stats = calculate_ptr_ngr_and_sc(
-        down_v, down_row.get("PTR MVA"), down_row.get("PTR %Z"), down_row.get("PTR NGR (Ohms)"), down_row.get("CT (A)")
-    )
-
+    # PTR %Z 3-phase through-fault ceiling for OC
     physical_ceiling = None
-    if fault_type == "EF":
-        ngr_ceilings = []
-        if down_ptr_stats["max_ef_current_A"]:
-            ngr_ceilings.append(down_ptr_stats["max_ef_current_A"])
-        if up_ptr_stats["max_ef_current_A"]:
-            ngr_ceilings.append(up_ptr_stats["max_ef_current_A"] / trans_ratio)
-        if ngr_ceilings:
-            physical_ceiling = min(ngr_ceilings)
-    elif fault_type == "OC":
+    if fault_type == "OC":
+        _, up_sc = calculate_ptr_sc(up_v, up_row.get("PTR MVA"), up_row.get("PTR %Z"))
+        _, down_sc = calculate_ptr_sc(down_v, down_row.get("PTR MVA"), down_row.get("PTR %Z"))
         sc_ceilings = []
-        if down_ptr_stats["max_3ph_sc_A"]:
-            sc_ceilings.append(down_ptr_stats["max_3ph_sc_A"])
-        if up_ptr_stats["max_3ph_sc_A"]:
-            sc_ceilings.append(up_ptr_stats["max_3ph_sc_A"] / trans_ratio)
+        if down_sc:
+            sc_ceilings.append(down_sc)
+        if up_sc:
+            sc_ceilings.append(up_sc / trans_ratio)
         if sc_ceilings:
             physical_ceiling = min(sc_ceilings)
 
@@ -325,7 +298,7 @@ def calculate_high_set_limit(up_row, down_row, fault_type="OC", margin=0.100, ma
         msg = f"{fault_type} capped by Upstream High-Set ({ceiling_limit:.0f} A)."
     if physical_ceiling is not None and (final_limit is None or physical_ceiling < final_limit):
         final_limit = physical_ceiling
-        msg = f"{fault_type} capped by PTR {'NGR EF' if fault_type == 'EF' else '%Z SC'} limit ({physical_ceiling:.0f} A)."
+        msg = f"OC capped by PTR %Z SC limit ({physical_ceiling:.0f} A)."
 
     return final_limit, math_limit, ceiling_limit, physical_ceiling, trans_ratio, msg
 
@@ -350,6 +323,13 @@ def resolve_external_upstream_row(ss_upstream_map, ss_name, full_df):
 
 def evaluate_element_audit(up_row, row, fault_type="OC", margin_sec=0.100, oc_limit_cap=None):
     """Evaluates 100ms High-Set and TMS coordination for a single element ('OC' or 'EF')."""
+    down_v = parse_voltage(row.get("Voltage", "11 kV"))
+    up_v = parse_voltage(up_row.get("Voltage", "33 kV"))
+
+    # Delta-Star (Dyn11) isolation: EF coordination is NOT required across different voltage levels
+    if fault_type == "EF" and down_v != up_v:
+        return np.nan, "N/A (Delta PTR)", "N/A (Delta PTR)", "Isolated by 33/11kV Delta winding (no EF grading needed)."
+
     curr_tms = pd.to_numeric(row.get(f"{fault_type} TMS"), errors="coerce")
     curr_inst = pd.to_numeric(row.get(f"{fault_type} Inst (A)"), errors="coerce")
     up_tms = pd.to_numeric(up_row.get(f"{fault_type} TMS"), errors="coerce")
@@ -401,8 +381,8 @@ def evaluate_element_audit(up_row, row, fault_type="OC", margin_sec=0.100, oc_li
 
 def run_hierarchical_audit(df, ss_upstream_map=None, margin_sec=0.100):
     """
-    Audits BOTH Overcurrent (OC) and Earth Fault (EF) across the substation hierarchy
-    and external upstream source (MPPTCL Default or Parent Substation).
+    Audits Overcurrent (OC) across full hierarchy and Earth Fault (EF) strictly within
+    each voltage level (respecting 33/11kV Delta-Star zero-sequence isolation).
     """
     if df is None or df.empty:
         return enforce_float_dtypes(pd.DataFrame(columns=COLUMNS))
@@ -495,7 +475,7 @@ def highlight_coordination_failures(row):
         return ["background-color: #ffebee; color: #b71c1c; font-weight: 500;"] * len(row)
     elif checks[0] == "SOURCE":
         return ["background-color: #e3f2fd; color: #0d47a1; font-weight: 500;"] * len(row)
-    elif all("PASS" in c for c in checks):
+    elif all(("PASS" in c or "N/A" in c) for c in checks):
         return ["background-color: #e8f5e9; color: #1b5e20;"] * len(row)
     return [""] * len(row)
 
@@ -591,13 +571,6 @@ def fetch_and_parse_sheet_tab(tab_name):
         if m_mva:
             ptr_mva_inferred = float(m_mva.group(1))
 
-        raw_ngr = coalesce_row_by_keywords(r_padded, ["ngr", "neutral earth", "neutral resistance", "earthing resistance"])
-        ngr_val = clean_numeric_field(raw_ngr)
-        max_ngr_ef = None
-        if ngr_val and ngr_val > 0:
-            v_kv_num = parse_voltage(voltage_val)
-            max_ngr_ef = round(((v_kv_num * 1000.0) / math.sqrt(3)) / ngr_val, 2)
-
         parsed_records.append({
             "Division": div_val,
             "Substation": substation_val,
@@ -607,8 +580,6 @@ def fetch_and_parse_sheet_tab(tab_name):
             "Curve": curve_val,
             "PTR MVA": ptr_mva_inferred,
             "PTR %Z": None,
-            "PTR NGR (Ohms)": ngr_val,
-            "Max NGR EF (A)": max_ngr_ef,
             "OC Pick-up (A)": oc_pu_amps,
             "OC TMS": float(oc_tms) if oc_tms is not None else np.nan,
             "OC Inst (A)": oc_inst_amps,
@@ -850,23 +821,14 @@ voltage_level = st.sidebar.selectbox("Voltage Level", ["132 kV", "33 kV", "11 kV
 ct_rating = st.sidebar.number_input("CT Rating (Primary Amps)", min_value=10.0, step=50.0, value=None)
 curve_type = st.sidebar.selectbox("Curve Type", list(CURVE_CONSTANTS.keys()), index=0)
 
-st.sidebar.header("3. PTR Impedance & Neutral Earth Resistance")
+st.sidebar.header("3. PTR Impedance (Optional)")
 ptr_mva = st.sidebar.number_input("PTR Capacity (MVA) [Optional]", min_value=0.5, step=0.5, value=None)
 ptr_z_pct = st.sidebar.number_input("PTR Impedance (%Z) [Optional]", min_value=1.0, step=0.05, value=None)
-ptr_ngr_ohms = st.sidebar.number_input("PTR Neutral Earth Resistance (Ohms) [Optional]", min_value=0.0, step=1.0, value=None)
 
 v_num_sidebar = parse_voltage(voltage_level)
-ptr_preview = calculate_ptr_ngr_and_sc(v_num_sidebar, ptr_mva, ptr_z_pct, ptr_ngr_ohms, ct_rating)
-if ptr_preview["max_ef_current_A"] or ptr_preview["max_3ph_sc_A"]:
-    preview_lines = []
-    if ptr_preview["max_3ph_sc_A"]:
-        preview_lines.append(f"Max 3Ph Fault (%Z): **{ptr_preview['max_3ph_sc_A']} A**")
-    if ptr_preview["max_ef_current_A"]:
-        preview_lines.append(
-            f"Max NGR EF Current: **{ptr_preview['max_ef_current_A']} A**  \n"
-            f"Rec. 51G/EF Pickup (20%): **{ptr_preview['rec_ef_pickup_A']} A** ({ptr_preview['plug_setting_pct']}% CT)"
-        )
-    st.sidebar.info("\n\n".join(preview_lines))
+i_fl_prev, i_sc_prev = calculate_ptr_sc(v_num_sidebar, ptr_mva, ptr_z_pct)
+if i_sc_prev:
+    st.sidebar.info(f"PTR Full Load: **{i_fl_prev} A** | Max 3Ph Fault (%Z): **{i_sc_prev} A**")
 
 st.sidebar.header("4. Phase Overcurrent (OC)")
 oc_pickup = st.sidebar.number_input("OC Pick-up (A)", min_value=1.0, step=5.0, value=None)
@@ -874,8 +836,7 @@ oc_tms = st.sidebar.number_input("OC TMS", min_value=0.005, max_value=5.0, step=
 oc_inst = st.sidebar.number_input("OC Inst / High-Set (A) [Optional]", min_value=10.0, step=10.0, value=None)
 
 st.sidebar.header("5. Earth Fault (EF)")
-ef_default_val = float(ptr_preview["rec_ef_pickup_A"]) if (ptr_ngr_ohms and ptr_preview["rec_ef_pickup_A"]) else None
-ef_pickup = st.sidebar.number_input("EF Pick-up (A)", min_value=1.0, step=1.0, value=ef_default_val)
+ef_pickup = st.sidebar.number_input("EF Pick-up (A)", min_value=1.0, step=1.0, value=None)
 ef_tms = st.sidebar.number_input("EF TMS", min_value=0.005, max_value=5.0, step=0.005, format="%.4f", value=None)
 ef_inst = st.sidebar.number_input("EF Inst / High-Set (A) [Optional]", min_value=10.0, step=10.0, value=None)
 
@@ -895,8 +856,6 @@ if st.sidebar.button("💾 Save Relay & Advance Step", type="primary"):
             "Curve": curve_type,
             "PTR MVA": float(ptr_mva) if ptr_mva is not None else np.nan,
             "PTR %Z": float(ptr_z_pct) if ptr_z_pct is not None else np.nan,
-            "PTR NGR (Ohms)": float(ptr_ngr_ohms) if ptr_ngr_ohms is not None else np.nan,
-            "Max NGR EF (A)": float(ptr_preview["max_ef_current_A"]) if ptr_preview["max_ef_current_A"] is not None else np.nan,
             "OC Pick-up (A)": float(oc_pickup) if oc_pickup is not None else np.nan,
             "OC TMS": round(float(oc_tms), 4) if oc_tms is not None else np.nan,
             "OC Inst (A)": float(oc_inst) if oc_inst is not None else np.nan,
@@ -958,7 +917,7 @@ if not db_df.empty:
     kpi4.metric("100ms EF HS FAIL", f"{ef_hs_fails}", delta="Reduce EF HS" if ef_hs_fails > 0 else "EF HS OK", delta_color="inverse" if ef_hs_fails > 0 else "normal")
     kpi5.metric("EF TMS FAIL", f"{ef_tms_fails}", delta="Check EF TMS" if ef_tms_fails > 0 else "EF TMS OK", delta_color="inverse" if ef_tms_fails > 0 else "normal")
 
-    st.subheader("🚨 Substation Hierarchy Coordination Status — OC & EF (MPPTCL Source → 33kV In → PTR → 11kV Main → Feeders)")
+    st.subheader("🚨 Substation Hierarchy Coordination Status — OC & EF (Delta PTR Isolated)")
     summary_cols = [
         "Substation", "Hierarchy", "Feeder", "Upstream Ref",
         "OC Pick-up (A)", "OC TMS", "OC Inst (A)", "Rec. OC HS <= (A)", "100ms OC HS Check", "OC TMS Check",
@@ -996,8 +955,6 @@ with col_table:
                 "CT (A)": st.column_config.NumberColumn("CT (A)", format="%.1f", step=10.0),
                 "PTR MVA": st.column_config.NumberColumn("PTR MVA", format="%.2f", step=0.5),
                 "PTR %Z": st.column_config.NumberColumn("PTR %Z", format="%.2f", step=0.05),
-                "PTR NGR (Ohms)": st.column_config.NumberColumn("PTR NGR (Ohms)", format="%.1f", step=1.0),
-                "Max NGR EF (A)": st.column_config.NumberColumn("Max NGR EF (A)", format="%.2f", disabled=True),
                 "OC Pick-up (A)": st.column_config.NumberColumn("OC Pick-up (A)", format="%.2f", step=1.0),
                 "OC TMS": st.column_config.NumberColumn("OC TMS", min_value=0.005, max_value=5.0, step=0.005, format="%.4f"),
                 "OC Inst (A)": st.column_config.NumberColumn("OC Inst (A)", format="%.1f", step=10.0),
@@ -1019,14 +976,7 @@ with col_table:
         
         btn_col1, btn_col2, btn_col3 = st.columns(3)
         if btn_col1.button("🔄 Commit & Re-Audit Changes", use_container_width=True):
-            edited_df = enforce_float_dtypes(edited_df)
-            for idx, r in edited_df.iterrows():
-                stats = calculate_ptr_ngr_and_sc(
-                    parse_voltage(r.get("Voltage")), r.get("PTR MVA"), r.get("PTR %Z"), r.get("PTR NGR (Ohms)"), r.get("CT (A)")
-                )
-                edited_df.at[idx, "Max NGR EF (A)"] = stats["max_ef_current_A"]
-
-            audited_df = run_hierarchical_audit(edited_df, st.session_state["ss_upstream_map"])
+            audited_df = run_hierarchical_audit(enforce_float_dtypes(edited_df), st.session_state["ss_upstream_map"])
             save_db(audited_df)
             st.success("Database updated & 100ms/TMS audit (OC & EF) refreshed!")
             if sync_gsheet_auto:
@@ -1088,7 +1038,7 @@ with col_calc:
             limit_ef, math_ef, ceil_ef, phys_ef, _, msg_ef = calculate_high_set_limit(up_row, down_row, fault_type="EF")
             
             if t_ratio != 1.0:
-                st.info(f"🔄 **Transformer Reflection:** Downstream faults are multiplied by **{t_ratio:.3f}**.")
+                st.info(f"🔄 **Transformer Reflection (OC only):** Downstream faults are multiplied by **{t_ratio:.3f}**.")
             elif up_row['Voltage'] == down_row['Voltage']:
                 st.info("⚡ **Same Voltage Bus:** No transformer reflection applied.")
 
@@ -1107,23 +1057,24 @@ with col_calc:
                 
             st.markdown("---")
             st.markdown("### Earth Fault (EF)")
-            if math_ef: st.write(f"📉 **Math Limit:** {math_ef:.0f} A")
-            if ceil_ef: st.write(f"🛑 **Upstream Ceiling:** {ceil_ef:.0f} A")
-            if phys_ef: st.write(f"🌍 **PTR NGR Max EF Ceiling:** {phys_ef:.0f} A")
-            
-            if limit_ef:
-                if limit_oc and limit_ef > limit_oc:
-                    practical_limit_ef = limit_oc
-                    st.error(f"**Required Setting:** Set EF High-Set <= **{practical_limit_ef:.0f} A**")
-                    st.caption("*(EF constrained further by practical OC limit).*")
-                    st.session_state['hs_limit_ef'] = practical_limit_ef
-                    limit_ef = practical_limit_ef
-                else:
-                    st.error(f"**Required Setting:** Set EF High-Set <= **{limit_ef:.0f} A**")
-                    st.caption(msg_ef)
-                    st.session_state['hs_limit_ef'] = limit_ef
+            if t_ratio != 1.0:
+                st.info("ℹ️ **Not Required:** 33/11kV Delta-Star (Dyn11) PTR isolates zero-sequence earth faults across voltage levels.")
             else:
-                st.warning(msg_ef)
+                if math_ef: st.write(f"📉 **Math Limit:** {math_ef:.0f} A")
+                if ceil_ef: st.write(f"🛑 **Upstream Ceiling:** {ceil_ef:.0f} A")
+                if limit_ef:
+                    if limit_oc and limit_ef > limit_oc:
+                        practical_limit_ef = limit_oc
+                        st.error(f"**Required Setting:** Set EF High-Set <= **{practical_limit_ef:.0f} A**")
+                        st.caption("*(EF constrained further by practical OC limit).*")
+                        st.session_state['hs_limit_ef'] = practical_limit_ef
+                        limit_ef = practical_limit_ef
+                    else:
+                        st.error(f"**Required Setting:** Set EF High-Set <= **{limit_ef:.0f} A**")
+                        st.caption(msg_ef)
+                        st.session_state['hs_limit_ef'] = limit_ef
+                else:
+                    st.warning(msg_ef)
                 
             st.session_state['hs_down_v'] = parse_voltage(down_row["Voltage"])
             st.session_state['last_analytics'] = {
@@ -1131,8 +1082,6 @@ with col_calc:
                 "Division": down_row.get("Division", ""),
                 "Upstream Relay": up_selection,
                 "Downstream Relay": down_selection,
-                "PTR NGR (Ohms)": up_row.get("PTR NGR (Ohms)", ""),
-                "Max NGR EF Ceiling (A)": round(phys_ef, 2) if phys_ef else None,
                 "OC Math Limit (A)": round(math_oc, 2) if math_oc else None,
                 "OC Ceiling Limit (A)": round(ceil_oc, 2) if ceil_oc else None,
                 "OC Recommended Limit (A)": round(limit_oc, 2) if limit_oc else None,
@@ -1171,7 +1120,8 @@ if not db_df.empty:
     fig = go.Figure()
     base_plot_currents = np.logspace(np.log10(10), np.log10(25000), 1000) 
 
-    if show_mpptcl_curve:
+    # For EF, only overlay MPPTCL 33kV source when plotting on the 33kV base (due to Delta-Star isolation)
+    if show_mpptcl_curve and (fault_type_key == "OC" or base_v_val >= 30):
         m_row = MPPTCL_DEFAULT_RELAY
         m_v = parse_voltage(m_row["Voltage"])
         m_pu = float(m_row[f"{fault_type_key} Pick-up (A)"])
@@ -1192,8 +1142,11 @@ if not db_df.empty:
     
     for _, row in db_df.iterrows():
         row_v_val = parse_voltage(row["Voltage"])
+        # For EF plotting, isolate curves to the selected voltage base (don't mix 11kV and 33kV EF)
+        if fault_type_key == "EF" and row_v_val != base_v_val:
+            continue
+
         c_const = CURVE_CONSTANTS.get(row["Curve"], 0.0607) 
-        
         pu_val = pd.to_numeric(row.get(f"{fault_type_key} Pick-up (A)"), errors="coerce")
         tms_val = pd.to_numeric(row.get(f"{fault_type_key} TMS"), errors="coerce")
         inst_val = pd.to_numeric(row.get(f"{fault_type_key} Inst (A)"), errors="coerce")
@@ -1204,14 +1157,11 @@ if not db_df.empty:
         pu_val = float(pu_val)
         tms_val = float(tms_val)
         
-        row_ptr_stats = calculate_ptr_ngr_and_sc(
-            row_v_val, row.get("PTR MVA"), row.get("PTR %Z"), row.get("PTR NGR (Ohms)"), row.get("CT (A)")
-        )
         max_phys_base = None
-        if fault_type_key == "EF" and row_ptr_stats["max_ef_current_A"]:
-            max_phys_base = row_ptr_stats["max_ef_current_A"] * (row_v_val / base_v_val)
-        elif fault_type_key == "OC" and row_ptr_stats["max_3ph_sc_A"]:
-            max_phys_base = row_ptr_stats["max_3ph_sc_A"] * (row_v_val / base_v_val)
+        if fault_type_key == "OC":
+            _, sc_max = calculate_ptr_sc(row_v_val, row.get("PTR MVA"), row.get("PTR %Z"))
+            if sc_max:
+                max_phys_base = sc_max * (row_v_val / base_v_val)
 
         x_vals, y_vals = [], []
         inst_val_base = float(inst_val) * (row_v_val / base_v_val) if pd.notna(inst_val) and float(inst_val) > 0 else None
@@ -1233,13 +1183,6 @@ if not db_df.empty:
             if not np.isnan(t_idmt_at_inst):
                 x_vals.extend([inst_val_base, inst_val_base, upper_plot_bound])
                 y_vals.extend([t_idmt_at_inst, 0.03, 0.03])
-
-        if fault_type_key == "EF" and max_phys_base:
-            fig.add_vline(
-                x=max_phys_base, line_dash="dot", line_color="purple",
-                annotation_text=f" {row['Feeder']} NGR Max: {max_phys_base:.0f}A",
-                annotation_position="bottom right"
-            )
 
         fig.add_trace(go.Scatter(
             x=x_vals, y=y_vals, mode='lines', 
