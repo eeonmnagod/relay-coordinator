@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "bundleVersion": 2,
+  "updatedAt": "2026-12-28T18:12:34Z",
+  "sourceCommit": "ec1b4d4",
+  "configFile": "relay_config.json",
+  "configSha256": "1890505f15036f37c3cf7622ff37b6cfbf62d9fc6b2dbde3c46aa13d7847223c",
+  "engineFile": "relay_engine.js",
+  "engineSha256": "19a361eb29806a0546bc26dd2b7ba519a63e537d8121a5e60ad7e2858e2e6794"
+}

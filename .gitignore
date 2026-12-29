@@ -1,0 +1,17 @@
+# Python / Streamlit local files & secrets
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.streamlit/
+service_account.json
+discom_relay_database.csv
+
+# Local release zips, keystores & build outputs
+*.zip
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+.DS_Store
